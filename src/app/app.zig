@@ -1709,7 +1709,10 @@ pub const App = struct {
             setSlot(&a.session_id, null);
             setSlot(&a.window_id, null);
         }
-        if (s.sessions.items.len == 0) return false;
+        if (s.sessions.items.len == 0) {
+            a.showSelected();
+            return false;
+        }
         setSlot(&a.session_id, a.firstWithWindows(s) orelse s.sessions.items[0].id);
         a.auto_picked = true;
         a.showSelected();
@@ -1729,9 +1732,16 @@ pub const App = struct {
     }
 
     fn showSelected(a: *App) void {
-        const s = a.server orelse return;
         const ws = a.workspace orelse return;
-        const sid = a.session_id orelse return;
+        const sid = a.session_id orelse {
+            // Nothing open: the empty workspace, with the sidebar, activity and tabs cleared to match.
+            ws.showNoSessions();
+            a.selectSidebarRow();
+            a.activity.changed();
+            a.rebuildTabs();
+            return;
+        };
+        const s = a.server orelse return;
         if (s.sessionView(sid) == null) return;
         const w = a.shownWindow();
         ws.show(sid, w);

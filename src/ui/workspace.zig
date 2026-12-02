@@ -201,6 +201,8 @@ pub const Workspace = struct {
     target_cur: [4]f64 = .{ 0, 0, 0, 0 },
     target_vel: [4]f64 = .{ 0, 0, 0, 0 },
     empty: *gtk.Widget,
+    empty_note: *gtk.Label,
+    empty_button: *gtk.Button,
     server: *Server,
     session_id: ?[]u8 = null,
     window_id: ?[]u8 = null,
@@ -296,7 +298,7 @@ pub const Workspace = struct {
         ew.setVisible(0);
         ew.setParent(root);
 
-        ws.* = .{ .root = root, .ghost = ghost.as(gtk.Widget), .target = target.as(gtk.Widget), .line = line.as(gtk.Widget), .swap_arrows = arrows.as(gtk.Widget), .empty = ew, .server = server };
+        ws.* = .{ .root = root, .ghost = ghost.as(gtk.Widget), .target = target.as(gtk.Widget), .line = line.as(gtk.Widget), .swap_arrows = arrows.as(gtk.Widget), .empty = ew, .empty_note = note, .empty_button = open_one, .server = server };
         gobject.Object.setData(root.as(gobject.Object), "renux-workspace", ws);
 
         const drag = gtk.GestureDrag.new();
@@ -320,6 +322,23 @@ pub const Workspace = struct {
         return ws;
     }
 
+    /// Nothing is open on this host: say so, and offer a session, rather than a window in one.
+    pub fn showNoSessions(ws: *Workspace) void {
+        if (ws.session_id) |s| gpa.free(s);
+        ws.session_id = null;
+        if (ws.window_id) |w| gpa.free(w);
+        ws.window_id = null;
+        ws.clear();
+        ws.presentEmpty("No sessions", "New Session", "app.new-session");
+        ws.empty.setVisible(1);
+    }
+
+    fn presentEmpty(ws: *Workspace, note: [:0]const u8, button: [:0]const u8, action: [:0]const u8) void {
+        ws.empty_note.setText(note);
+        ws.empty_button.setLabel(button);
+        ws.empty_button.as(gtk.Actionable).setActionName(action);
+    }
+
     /// Shows a window, or nothing when `window` is null.
     pub fn show(ws: *Workspace, session_id: []const u8, window: ?*const view.Window) void {
         const same_session = if (ws.session_id) |s| std.mem.eql(u8, s, session_id) else false;
@@ -328,6 +347,7 @@ pub const Workspace = struct {
             replace(&ws.session_id, session_id);
             ws.snap = true;
         }
+        if (window == null) ws.presentEmpty("No windows in this session", "New Window", "app.new-window");
         ws.empty.setVisible(@intFromBool(window == null));
         const w = window orelse return ws.clear();
         ws.clearDividers();
