@@ -919,6 +919,7 @@ pub const Board = struct {
             }
             const has_group = c.members.items.len + c.needs > 0;
             if (has_group) {
+                c.folded = lineage.isFolded(c.window_id, .board);
                 if (c.group == null) c.group = Group.create(c);
                 c.group.?.update(c);
             }
@@ -947,6 +948,7 @@ pub const Board = struct {
     fn toggleGroup(root: *Card, keyboard: bool) void {
         if (root.members.items.len == 0) return;
         root.folded = !root.folded;
+        lineage.setFolded(root.window_id, root.session_id, .board, root.folded);
         root.board.focusCard(root, keyboard);
         root.group.?.header(root);
     }

@@ -908,7 +908,7 @@ fn fileIcon(path: []const u8) *gtk.DrawingArea {
     area.setContentWidth(18);
     area.setContentHeight(18);
     area.as(gtk.Widget).setValign(.center);
-    const found = if (kindOf(path)) |k| if (k.icon.len > 0) programs.iconFor(null, k.icon) else null else null;
+    const found = if (kindOf(path)) |k| if (k.icon.len > 0) programs.builtinIcon(k.icon) else null else null;
     const icon: ?*anyopaque = if (found) |i| @ptrCast(@constCast(i)) else null;
     area.setDrawFunc(&drawIcon, icon, null);
     return area;

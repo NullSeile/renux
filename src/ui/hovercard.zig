@@ -18,7 +18,6 @@ const Server = server_mod.Server;
 const view = @import("../rex/view.zig");
 const blockicon = @import("../icons/blockicon.zig");
 const programs = @import("../icons/programs.zig");
-const Icon = @import("../icons/program_icons.zig").Icon;
 const settings = @import("../settings/settings.zig");
 const draw_util = @import("../util/draw.zig");
 const popmotion = @import("popmotion.zig");
@@ -297,7 +296,6 @@ const Pane = struct {
     said: ?[:0]const u8 = null,
     status: ?Status = null,
     since: i64 = 0,
-    icon: ?*const Icon = null,
     target: *Target,
 };
 
@@ -309,7 +307,6 @@ fn z(al: std.mem.Allocator, text: []const u8) ?[:0]const u8 {
 fn gather(al: std.mem.Allocator, ctx: *const Ctx, w: *const view.Window) []Pane {
     var panes: std.ArrayList(Pane) = .empty;
     var buf: [320]u8 = undefined;
-    const brand = settings.current.brand_icons;
     for (w.layers) |l| for (l.blocks) |b| {
         if (!b.isTerminal() or panes.items.len == max_panes) continue;
         const info = ctx.server.blockInfo(b.id);
@@ -329,7 +326,6 @@ fn gather(al: std.mem.Allocator, ctx: *const Ctx, w: *const view.Window) []Pane 
             .id = target.block_id,
             .name = z(al, own_title orelse programs.displayTitle(&buf, prog, null)) orelse continue,
             .status = Status.of(info),
-            .icon = if (!brand) null else if (info) |i| programs.iconFor(if (i.has_status) i.status_app else null, i.program) else null,
             .target = target,
         };
         if (info) |i| {
@@ -780,9 +776,13 @@ const Map = struct {
             draw_util.roundRect(cr, p[0], p[1], p[2], p[3], 6);
             cr.clip();
             defer cr.restore();
+            // An open map can outlive the custom icon it showed before a folder reload.
+            const server = pane.target.server;
+            const info = if (settings.current.brand_icons and server.isLive()) server.blockInfo(pane.id) else null;
+            const icon = if (info) |block| programs.iconFor(if (block.has_status) block.status_app else null, block.program) else null;
             if (style.tiles) {
-                programs.drawTileWide(cr, pane.icon, p[0] + 7, p[1] + 7, tile_w, size, dark, neutral, ink_rgb);
-            } else programs.drawGlyph(cr, pane.icon, p[0] + 7, p[1] + 7, size, ink_rgb);
+                programs.drawTileWide(cr, icon, p[0] + 7, p[1] + 7, tile_w, size, dark, neutral, ink_rgb);
+            } else programs.drawGlyph(cr, icon, p[0] + 7, p[1] + 7, size, ink_rgb);
             const room = p[2] - tile_w - 20;
             if (room > 24) text(cr, widget, pane.name, p[0] + tile_w + 13, p[1] + 5, room, ink, 0.95, false, null);
             var y = p[1] + size + 12;

@@ -216,6 +216,8 @@ pub const Settings = struct {
     /// The sidebar shows windows that a pane opened, such as an orchestrator's agents, under
     /// the window they were opened from, where they can be folded away.
     group_spawned_windows: bool = false,
+    /// Initial state of groups in the sidebar and on the Agent Board.
+    collapse_spawned_windows: bool = false,
     /// Hidden also keeps spawned agents off the activity panel, as the old switch did.
     board_subagents: Subagents = .flat,
     /// Link schemes, such as vscode, that open their app without asking.
@@ -1104,6 +1106,19 @@ test "a save keeps what another window wrote, unknown keys and comments" {
     try std.testing.expect(std.mem.indexOf(u8, text, "labels=box;") != null);
     // What this window didn't change isn't written at all.
     try std.testing.expect(std.mem.indexOf(u8, text, "font=") == null);
+}
+
+test "collapsing spawned windows is opt-in and independent of grouping" {
+    const root = try testFolder("[renux]\ngroup-spawned-windows=true\n");
+    defer removeTestFolder(root);
+    load();
+    try std.testing.expect(!current.collapse_spawned_windows);
+    current.collapse_spawned_windows = true;
+    save();
+    flush();
+    load();
+    try std.testing.expect(current.group_spawned_windows and current.collapse_spawned_windows);
+    try std.testing.expectEqual(Subagents.flat, current.board_subagents);
 }
 
 test "the former hide-spawned-agents switch is respected until a display mode is chosen" {
