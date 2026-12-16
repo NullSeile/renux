@@ -95,6 +95,26 @@ Rebuild your system as usual. The package installs the `renux` command and a des
 `renux --toggle` shows or hides the running window, for a desktop shortcut.
 Settings are kept in `~/.config/renux`.
 
+## Custom program icons
+
+Open **Settings → Themes → Program Icons → Open Folder** or go to
+`~/.config/renux/icons/` (`$XDG_CONFIG_HOME/renux/icons/` if set). Drop in `pi.svg` to
+replace Pi's icon, or `mytool.svg` to give a new command an icon. Use an SVG with a
+transparent background: Renux uses its shape and picks a contrasting foreground color.
+
+To set the tile colors, add a `colors.txt` file in the same folder, with one name and
+six-digit hex color per line:
+
+```text
+pi 8B5CF6
+mytool 2F9E44
+```
+
+Without a color, Renux keeps the built-in tile color or uses a neutral tile for new
+commands. Names are case-insensitive. An exact command like `nvim.svg` takes priority
+over a shared icon like `neovim.svg`. Changes apply while Renux is running. Remove an
+SVG to restore the default.
+
 ## Keys
 
 Key bindings come from your Rex config, so the keys you know work here. Renux adds an action

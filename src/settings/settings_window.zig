@@ -59,6 +59,7 @@ const Ctx = struct {
     font_preview: ?*gtk.Label = null,
     /// The drawings that follow the settings: each is drawn again when a setting changes.
     drawings: std.ArrayList(*gtk.Widget) = .empty,
+    icon_sample: ?*gtk.Widget = null,
     shortcuts_page: shortcuts.Page,
 
     fn al(ctx: *Ctx) std.mem.Allocator {
@@ -228,6 +229,11 @@ pub fn wholePage() ?*gtk.Widget {
 /// Draws the window's pictures and samples again, after a setting they show changed.
 fn redrawArt(ctx: *Ctx) void {
     for (ctx.drawings.items) |w| w.queueDraw();
+}
+
+pub fn refreshIconSample() void {
+    const ctx = open_ctx orelse return;
+    if (ctx.icon_sample) |sample| sample.queueDraw();
 }
 
 fn keepDrawing(ctx: *Ctx, w: *gtk.Widget) *gtk.Widget {
@@ -973,8 +979,17 @@ fn iconRows(ctx: *Ctx, p: *adw.PreferencesPage) void {
     const g = group(p, "Program Icons");
     const box = gtk.Box.new(.vertical, 0);
     box.as(gtk.Widget).addCssClass("settings-sample-row");
-    box.append(keepDrawing(ctx, art.iconSample()));
+    const sample = keepDrawing(ctx, art.iconSample());
+    ctx.icon_sample = sample;
+    box.append(sample);
     plainRow(g, box.as(gtk.Widget));
+    const custom = adw.ActionRow.new();
+    custom.as(adw.PreferencesRow).setTitle("Custom program icons");
+    custom.setSubtitle("Add an SVG named for the command, like pi.svg. To set its tile color, add a line like pi 8B5CF6 to colors.txt.");
+    const open_folder = rowButton("Open Folder");
+    _ = gtk.Button.signals.clicked.connect(open_folder, *Ctx, &openIconFolder, ctx, .{});
+    custom.addSuffix(open_folder.as(gtk.Widget));
+    g.add(custom.as(gtk.Widget));
     switchRow(ctx, g, "Icon backgrounds", &settings.current.icon_backgrounds, App.iconsChanged);
     segments(ctx, g, "Shape", settings.IconShape, &settings.current.icon_shape, &.{ "Wide", "Square" }, App.iconsChanged);
     stackRow(ctx, g);
@@ -985,6 +1000,17 @@ fn iconRows(ctx: *Ctx, p: *adw.PreferencesPage) void {
     const reset = rowButton("Reset");
     _ = gtk.Button.signals.clicked.connect(reset, *IconFinish, &IconFinish.reset, finish, .{});
     g.setHeaderSuffix(reset.as(gtk.Widget));
+}
+
+fn openIconFolder(_: *gtk.Button, ctx: *Ctx) callconv(.c) void {
+    const path = @import("../icons/programs.zig").iconFolder() orelse return;
+    defer gpa.free(path);
+    if (glib.mkdirWithParents(path.ptr, 0o700) != 0) return ctx.app.toast("Couldn't create the program icons folder");
+    const folder = gio.File.newForPath(path.ptr);
+    defer folder.as(gobject.Object).unref();
+    const launcher = gtk.FileLauncher.new(folder);
+    defer launcher.unref();
+    launcher.launch(ctx.app.window.as(gtk.Window), null, null, null);
 }
 
 /// How many of a window's other panes show as tiles behind its own: a slider from none to

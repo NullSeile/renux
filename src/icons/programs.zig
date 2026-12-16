@@ -72,8 +72,108 @@ pub fn isAgent(process: ?[]const u8) bool {
     return agents.has(lower(&buf, base));
 }
 
+/// Process names, including ones reported by remote hosts, only look up entries here. Only
+/// files found in the local icons folder are opened, never paths supplied by a process.
+var custom: std.StringHashMapUnmanaged(table.Icon) = .empty;
+
+pub fn iconFolder() ?[:0]u8 {
+    const config = settings.folder() orelse return null;
+    defer gpa.free(config);
+    return std.fmt.allocPrintSentinel(gpa, "{s}/icons", .{config}, 0) catch null;
+}
+
+fn clearCustom() void {
+    var it = custom.valueIterator();
+    while (it.next()) |icon| {
+        icon.svg.?.as(gobject.Object).unref();
+        gpa.free(icon.slug);
+    }
+    custom.clearRetainingCapacity();
+}
+
+pub fn reloadIcons() void {
+    const path = iconFolder() orelse return;
+    defer gpa.free(path);
+    const io = @import("../main.zig").io;
+    const dir = std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true }) catch return clearCustom();
+    defer dir.close(io);
+    loadIcons(io, dir);
+}
+
+fn readIconFile(io: std.Io, dir: std.Io.Dir, filename: []const u8) ?[]u8 {
+    const stat = dir.statFile(io, filename, .{}) catch return null;
+    if (stat.kind != .file or stat.size == 0) return null;
+    return dir.readFileAlloc(io, filename, gpa, .limited(1024 * 1024)) catch null;
+}
+
+fn loadIcons(io: std.Io, dir: std.Io.Dir) void {
+    clearCustom();
+    var files = dir.iterate();
+    while (files.next(io) catch null) |entry| {
+        const file = entry.name;
+        if (file[0] == '.' or !std.ascii.endsWithIgnoreCase(file, ".svg")) continue;
+        const stem = file[0 .. file.len - 4];
+        if (stem.len > 64) continue;
+        var buf: [64]u8 = undefined;
+        const name = lower(&buf, stem);
+        if (name.len == 0 or custom.contains(name)) continue;
+        const data = readIconFile(io, dir, file) orelse continue;
+        defer gpa.free(data);
+        // No base URI: a custom SVG cannot pull in other files relative to its location.
+        const svg = rsvg.Handle.newFromData(data.ptr, data.len, null) orelse continue;
+        const slug = gpa.dupe(u8, name) catch {
+            svg.as(gobject.Object).unref();
+            continue;
+        };
+        const color = if (builtinIcon(name)) |icon| icon.color else null;
+        custom.put(gpa, slug, .{ .slug = slug, .color = color, .svg = svg }) catch {
+            gpa.free(slug);
+            svg.as(gobject.Object).unref();
+        };
+    }
+    const colors = readIconFile(io, dir, "colors.txt") orelse return;
+    defer gpa.free(colors);
+    applyColors(colors);
+}
+
+/// The same format as data/program-icons/colors.txt, also accepting a leading # on the color.
+fn applyColors(colors: []const u8) void {
+    var lines = std.mem.tokenizeAny(u8, colors, "\r\n");
+    while (lines.next()) |line| {
+        var words = std.mem.tokenizeAny(u8, line, " \t");
+        const key = words.next() orelse continue;
+        if (key[0] == '#') continue;
+        var buf: [64]u8 = undefined;
+        const icon = custom.getPtr(lower(&buf, key)) orelse continue;
+        const value = words.next() orelse continue;
+        const hex = if (value[0] == '#') value[1..] else value;
+        if (hex.len != 6) continue;
+        var rgb: [3]u8 = undefined;
+        _ = std.fmt.hexToBytes(&rgb, hex) catch continue;
+        icon.color = std.mem.readInt(u24, &rgb, .big);
+    }
+}
+
+/// File previews use the bundled language artwork, not a process override.
+pub fn builtinIcon(raw: []const u8) ?*const table.Icon {
+    return lookup(raw, false);
+}
+
+fn lookup(raw: []const u8, use_custom: bool) ?*const table.Icon {
+    const name = aliases.get(raw) orelse raw;
+    const slug = slugs.get(name) orelse name;
+    if (use_custom and custom.count() > 0) {
+        // A specific override (nvim.svg) wins over the shared one (neovim.svg).
+        if (custom.getPtr(raw)) |icon| return icon;
+        if (custom.getPtr(name)) |icon| return icon;
+        if (custom.getPtr(slug)) |icon| return icon;
+    }
+    for (&table.icons) |*icon| if (std.mem.eql(u8, icon.slug, slug)) return icon;
+    return null;
+}
+
 /// The icon for what a block runs: its own status report wins, then its script, then its process
-/// (given as `name/script`).
+/// (given as `name/script`). Custom icons are borrowed until the next icons folder reload.
 pub fn iconFor(status_app: ?[]const u8, process: ?[]const u8) ?*const table.Icon {
     var buf: [3][64]u8 = undefined;
     var names: [3][]const u8 = undefined;
@@ -93,24 +193,21 @@ pub fn iconFor(status_app: ?[]const u8, process: ?[]const u8) ?*const table.Icon
         names[n] = lower(&buf[n], name);
         n += 1;
     }
-    for (names[0..n]) |raw| {
-        const name = aliases.get(raw) orelse raw;
-        const slug = slugs.get(name) orelse name;
-        for (&table.icons) |*icon| if (std.mem.eql(u8, icon.slug, slug)) return icon;
-    }
+    for (names[0..n]) |raw| if (lookup(raw, true)) |icon| return icon;
     return null;
 }
 
 fn lower(buf: *[64]u8, s: []const u8) []const u8 {
     const t = std.mem.trim(u8, s, " ");
-    const n = @min(t.len, buf.len);
-    for (t[0..n], 0..) |c, i| buf[i] = std.ascii.toLower(c);
-    return buf[0..n];
+    if (t.len > buf.len) return "";
+    for (t, 0..) |c, i| buf[i] = std.ascii.toLower(c);
+    return buf[0..t.len];
 }
 
 var handles: std.StringHashMapUnmanaged(*rsvg.Handle) = .empty;
 
 fn handleFor(icon: *const table.Icon, dark_glyph: bool) ?*rsvg.Handle {
+    if (icon.svg) |svg| return svg;
     var key_buf: [80]u8 = undefined;
     const key = std.fmt.bufPrint(&key_buf, "{s}:{}", .{ icon.slug, dark_glyph }) catch return null;
     if (handles.get(key)) |h| return h;
@@ -179,8 +276,9 @@ pub fn tileColor(icon: ?*const table.Icon, canvas_dark: bool, neutral: u32) u32 
 
 fn brandColor(icon: ?*const table.Icon, canvas_dark: bool) ?u32 {
     const i = icon orelse return null;
-    const l = luma(i.color);
-    return if ((canvas_dark and l > 0.04) or (!canvas_dark and l < 0.85)) i.color else null;
+    const color = i.color orelse return null;
+    const l = luma(color);
+    return if ((canvas_dark and l > 0.04) or (!canvas_dark and l < 0.85)) color else null;
 }
 
 /// Fills a tile's shape in `color` with a finish: for a program's own tile, and for the tiles
@@ -294,6 +392,8 @@ fn drawTileFinished(cr: *cairo.Context, icon: ?*const table.Icon, x0: f64, y: f6
     const gy = y + (size - glyph) / 2;
     if (icon) |i| {
         const dark_glyph = if (brand) |b| luma(b) > 0.6 else luma(ink) < 0.5;
+        // Custom SVGs may use strokes, groups or several paths. Tint the whole silhouette.
+        if (i.svg != null) return drawGlyph(cr, i, gx, gy, glyph, if (dark_glyph) 0x111111 else 0xffffff);
         if (handleFor(i, dark_glyph)) |h| {
             const viewport: rsvg.Rectangle = .{ .f_x = gx, .f_y = gy, .f_width = glyph, .f_height = glyph };
             _ = h.renderDocument(cr, &viewport, null);
@@ -403,6 +503,37 @@ test "program names map to icons" {
     try std.testing.expectEqualStrings("~/renux", shortFolder(&buf, "file://mac.local/Users/someone/renux"));
     try std.testing.expectEqualStrings("~", shortFolder(&buf, "/home/someone"));
     try std.testing.expectEqualStrings("/etc", shortFolder(&buf, "/etc"));
+}
+
+test "custom SVGs override exact commands and aliases, reload, and fall back to bundled icons" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    defer clearCustom();
+    const svg =
+        \\<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><circle cx="16" cy="16" r="12"/></svg>
+    ;
+    for ([_][]const u8{ "pi.svg", "mytool.svg", "neovim.svg", "nvim.svg" }) |file| {
+        try tmp.dir.writeFile(io, .{ .sub_path = file, .data = svg });
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "colors.txt", .data = "# tile colors\npi 8B5CF6\nmytool #198abC\nnvim not-hex\n" });
+    loadIcons(io, tmp.dir);
+    try std.testing.expect(iconFor("Pi", "node").?.svg != null);
+    try std.testing.expectEqual(0x8b5cf6, iconFor(null, "node/pi.js").?.color.?);
+    try std.testing.expectEqual(0x198abc, iconFor(null, "-MyTool").?.color.?);
+    try std.testing.expectEqualStrings("nvim", iconFor(null, "nvim").?.slug);
+    try std.testing.expectEqual(builtinIcon("nvim").?.color, iconFor(null, "nvim").?.color);
+    try std.testing.expect(builtinIcon("pi").?.svg == null);
+    try std.testing.expect(iconFor("../mytool", null) == null);
+
+    try tmp.dir.deleteFile(io, "nvim.svg");
+    try tmp.dir.deleteFile(io, "colors.txt");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pi.svg", .data = "not an SVG" });
+    loadIcons(io, tmp.dir);
+    try std.testing.expectEqualStrings("neovim", iconFor(null, "nvim").?.slug);
+    try std.testing.expect(iconFor(null, "nvim").?.svg != null);
+    try std.testing.expect(iconFor(null, "pi") == builtinIcon("pi"));
+    try std.testing.expectEqual(0x363636, tileColor(iconFor(null, "mytool"), true, 0x363636));
 }
 
 test "titles name the program and its folder" {

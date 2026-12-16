@@ -519,6 +519,8 @@ pub const App = struct {
     agents_only: bool = false,
     agents_clock: c_uint = 0,
     config_timer: c_uint = 0,
+    icon_monitor: ?*gio.FileMonitor = null,
+    icons_stale: bool = false,
     filter_menu: *gio.Menu = undefined,
     mode_chip: *gtk.Label = undefined,
     /// The keys that can follow a prefix or work in a key mode, while one is waiting.
@@ -1006,29 +1008,29 @@ pub const App = struct {
         menu.append("Settings…", "app.settings");
     }
 
-    /// Watches the settings file and the themes folder, so a change made outside this window
-    /// takes effect at once: a script that switches color themes, another Renux window, an
-    /// editor. Folders are watched rather than files, since most programs save by writing a
-    /// new file over the old one.
+    /// Watch folders rather than individual files: editors often save by replacing a file.
     fn watchConfig(a: *App) void {
-        const config = settings.folder() orelse return;
-        defer gpa.free(config);
-        _ = glib.mkdirWithParents(config.ptr, 0o700);
-        const themes_dir = @import("../settings/theme_editor.zig").dir();
-        defer if (themes_dir) |d| gpa.free(d);
-        if (themes_dir) |d| _ = glib.mkdirWithParents(d.ptr, 0o700);
-        inline for (.{ @as(?[:0]u8, config), themes_dir }) |maybe| if (maybe) |path| {
-            const folder = gio.File.newForPath(path.ptr);
-            defer folder.as(gobject.Object).unref();
-            // The monitor is kept for the life of the app.
-            if (folder.monitorDirectory(.{ .watch_moves = true }, null, null)) |monitor| {
-                _ = gio.FileMonitor.signals.changed.connect(monitor, *App, &configChanged, a, .{});
-            }
-        };
+        _ = a.watchFolder(settings.folder());
+        _ = a.watchFolder(@import("../settings/theme_editor.zig").dir());
+        a.icon_monitor = a.watchFolder(programs.iconFolder());
+        programs.reloadIcons();
     }
 
-    fn configChanged(_: *gio.FileMonitor, _: *gio.File, _: ?*gio.File, _: gio.FileMonitorEvent, a: *App) callconv(.c) void {
+    fn watchFolder(a: *App, owned: ?[:0]u8) ?*gio.FileMonitor {
+        const path = owned orelse return null;
+        defer gpa.free(path);
+        _ = glib.mkdirWithParents(path.ptr, 0o700);
+        const folder = gio.File.newForPath(path.ptr);
+        defer folder.as(gobject.Object).unref();
+        // The monitor is kept for the life of the app.
+        const monitor = folder.monitorDirectory(.{ .watch_moves = true }, null, null) orelse return null;
+        _ = gio.FileMonitor.signals.changed.connect(monitor, *App, &configChanged, a, .{});
+        return monitor;
+    }
+
+    fn configChanged(monitor: *gio.FileMonitor, _: *gio.File, _: ?*gio.File, _: gio.FileMonitorEvent, a: *App) callconv(.c) void {
         // A save is several events in a row; they are taken up together a moment later.
+        if (monitor == a.icon_monitor) a.icons_stale = true;
         if (a.config_timer != 0) _ = glib.Source.remove(a.config_timer);
         a.config_timer = glib.timeoutAdd(120, &configSettled, a);
     }
@@ -1036,6 +1038,12 @@ pub const App = struct {
     fn configSettled(data: ?*anyopaque) callconv(.c) c_int {
         const a: *App = @ptrCast(@alignCast(data.?));
         a.config_timer = 0;
+        if (a.icons_stale) {
+            a.icons_stale = false;
+            programs.reloadIcons();
+            a.iconsChanged();
+            @import("../settings/settings_window.zig").refreshIconSample();
+        }
         if (settings.reload()) {
             a.themeChanged();
             a.fontChanged();
