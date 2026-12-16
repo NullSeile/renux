@@ -29,6 +29,7 @@ const Palette = @import("../ui/palette.zig").Palette;
 const prompt_ui = @import("../ui/prompt.zig");
 const prompt_json = @import("../util/json.zig");
 const reorder = @import("../ui/reorder.zig");
+const hovercard = @import("../ui/hovercard.zig");
 const sidebar_tools = @import("../ui/sidebar_tools.zig");
 const sidebar_slide = @import("../ui/sidebar_slide.zig");
 const wayland = @import("../platform/wayland.zig");
@@ -145,7 +146,7 @@ const css =
     \\.peek-picture { margin: 10px; }
     \\.peek button { padding: 5px 7px 5px 14px; border-radius: 9px; }
     \\.peek-key { font-family: monospace; font-size: 0.8em; padding: 2px 7px; border-radius: 6px; background-color: alpha(currentColor, 0.14); }
-    \\.sidebar-header { min-height: 52px; padding: 0 8px; }
+    \\.sidebar-header, .sidebar-footer { min-height: 52px; padding: 0 8px; }
     \\.renux-sidebar list { background: none; padding: 2px 8px 8px 8px; }
     \\.renux-sidebar list > row { border-radius: 8px; min-height: 30px; padding: 0 5px 0 8px; margin: 0 0 3px 0; }
     \\.renux-sidebar list > row:selected { background-color: alpha(@window_fg_color, 0.09); box-shadow: 0 1px 3px alpha(black, 0.14); }
@@ -193,10 +194,8 @@ const css =
     \\.renux-sidebar list > row.closing { animation: rows-close 260ms cubic-bezier(0.33, 1, 0.68, 1) both; }
     \\.sidebar-handle { background: none; }
     \\.sidebar-handle:hover { background-image: linear-gradient(to right, transparent 3px, alpha(@accent_bg_color, 0.6) 3px, alpha(@accent_bg_color, 0.6) 5px, transparent 5px); }
-    \\.sidebar-footer { padding: 8px 12px 12px 12px; }
-    \\.sidebar-footer > * { margin-left: 2px; }
-    \\.filter-pill { border-radius: 99px; min-height: 30px; padding: 0 8px; transition: background-color 140ms ease-out, color 140ms ease-out; }
-    \\.filter-pill.filtered { background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.35); }
+    \\.sidebar-footer menubutton > button { min-width: 26px; min-height: 26px; padding: 0; border-radius: 7px; }
+    \\.filter-pill.filtered { opacity: 1; background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.35); }
     \\.filter-pill.filtered:hover { background-color: alpha(@accent_bg_color, 0.24); }
     \\.window-card.alone { margin-left: 8px; }
     \\.content .workspace { margin: 8px; }
@@ -233,7 +232,7 @@ const css =
     \\window.tight .content .workspace { margin: 0; }
     \\window.tight.no-headers .content.alone .workspace { margin-top: 38px; }
     \\window.tight:not(.tabs-above) .window-corner { min-height: 38px; }
-    \\window.tight:not(.tabs-above) .sidebar-header { min-height: 38px; }
+    \\window.tight:not(.tabs-above) .sidebar-header, window.tight:not(.tabs-above) .sidebar-footer { min-height: 38px; }
     \\window.tight .pane-card { border-radius: 0; border: none; box-shadow: none; }
     \\window.tight .workspace { background-color: @renux_stroke_subtle; }
     \\window.tight .pane-card.focused .pane-title .title { color: @accent_color; }
@@ -337,7 +336,7 @@ const Row = struct { host: *Host, session_id: []u8, window_id: []u8, block_id: [
 
 /// One row the sidebar should have, worked out from the servers before any widget is touched.
 const RowPlan = struct {
-    kind: enum { host, session, window, agent },
+    kind: enum { host, session, window },
     /// Everything about the row that is built into its widgets. Rows whose keys match what is
     /// on screen are updated where they are, so menus stay open and hover and scroll are kept.
     key: u64,
@@ -651,7 +650,7 @@ pub const App = struct {
         // Sidebar: window controls and a menu on top, sessions and their windows, then a footer.
         a.sidebar = gtk.ListBox.new();
         a.sidebar.as(gtk.Widget).addCssClass("navigation-sidebar");
-        @import("../ui/hovercard.zig").go = .{ .ctx = a, .f = &hoverGo };
+        hovercard.go = .{ .ctx = a, .f = &hoverGo };
         _ = gtk.ListBox.signals.row_activated.connect(a.sidebar, *App, &rowActivated, a, .{});
         // Shift or Ctrl and a click picks a window's row instead of showing it.
         const pick_click = gtk.GestureClick.new();
@@ -663,6 +662,7 @@ pub const App = struct {
         scroller.setChild(a.sidebar.as(gtk.Widget));
         scroller.as(gtk.Widget).setVexpand(1);
         a.sidebar_scroller = scroller;
+        _ = gtk.Adjustment.signals.value_changed.connect(scroller.getVadjustment(), ?*anyopaque, &hovercard.scrolled, null, .{});
         a.sidebar_layer = gtk.Fixed.new();
         a.sidebar_layer.as(gtk.Widget).setCanTarget(0);
         a.sidebar_layer.as(gtk.Widget).setOverflow(.hidden);
@@ -728,6 +728,8 @@ pub const App = struct {
         steadyMenu(a.filter_button);
         a.filter_button.setChild(icons.image(.filter, 16));
         a.filter_button.as(gtk.Widget).addCssClass("filter-pill");
+        a.filter_button.as(gtk.Widget).addCssClass("icon-button");
+        a.filter_button.as(gtk.Widget).setValign(.center);
         // Plain like the buttons beside it until a host is picked; then it lights up.
         a.filter_button.as(gtk.Widget).addCssClass("flat");
         a.filter_button.as(gtk.Widget).setTooltipText("Show one host or all of them");
@@ -2088,13 +2090,52 @@ pub const App = struct {
         a.setSidebarWidth(settings.current.sidebar_width);
     }
 
+    test "the eye keeps one window's agents distinct and its folded session accessible" {
+        const data =
+            \\{"session_id":"s","windows":[{"window_id":"shell"},{"window_id":"w","layers":[{"blocks":[
+            \\{"block_id":"a","creator_name":"rex.terminal"},{"block_id":"b","creator_name":"rex.terminal"}]}]}]}
+        ;
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa, data, .{});
+        defer parsed.deinit();
+        const v = (try view.parse(parsed.value)).?;
+        defer v.destroy();
+        var s: Server = .{ .url = &.{}, .client_label = &.{} };
+        defer s.sessions.deinit(gpa);
+        defer s.views.deinit(gpa);
+        defer s.blocks.deinit(gpa);
+        try s.sessions.append(gpa, .{ .id = @constCast(v.session_id), .label = &.{} });
+        try s.views.put(gpa, v.session_id, v);
+        for ([_][]const u8{ "a", "b" }) |id| try s.blocks.put(gpa, id, .{ .has_status = true });
+        const saved = settings.current;
+        defer settings.current = saved;
+        settings.current.tab_position = .above;
+        settings.current.group_spawned_windows = false;
+        var a: App = .{ .app = undefined, .agents_only = true };
+        var h: Host = .{ .app = &a, .server = &s, .page = @constCast("local"), .workspace = undefined, .label = &.{}, .shot = undefined };
+        defer a.hosts.deinit(gpa);
+        try a.hosts.append(gpa, &h);
+        var plan: std.ArrayList(RowPlan) = .empty;
+        defer plan.deinit(gpa);
+        a.planSidebar(&plan);
+        try std.testing.expectEqual(3, plan.items.len);
+        for (plan.items[1..]) |row| try std.testing.expect(row.kind == .window and row.window == &v.windows[1]);
+        try std.testing.expectEqualStrings("a", plan.items[1].block_id);
+        try std.testing.expectEqualStrings("b", plan.items[2].block_id);
+        try std.testing.expect(plan.items[1].key != plan.items[2].key);
+        try a.collapsed.put(gpa, v.session_id, {});
+        defer a.collapsed.deinit(gpa);
+        plan.clearRetainingCapacity();
+        a.planSidebar(&plan);
+        try std.testing.expectEqual(1, plan.items.len);
+        try std.testing.expect(plan.items[0].kind == .session and plan.items[0].collapsed);
+    }
+
     /// The rows the sidebar should have now, in order: each host's name when several are shown,
     /// then its sessions, each followed by its windows unless they are folded away or shown as
     /// tabs above the panes.
     fn planSidebar(a: *App, plan: *std.ArrayList(RowPlan)) void {
-        if (a.agents_only) return a.planAgents(plan);
         const several = a.hosts.items.len > 1 and a.filter == null;
-        const above = settings.current.tab_position == .above;
+        const above = settings.current.tab_position == .above and !a.agents_only;
         for (a.hosts.items) |h| {
             if (a.filter) |f| if (f != h) continue;
             if (several) {
@@ -2104,6 +2145,14 @@ pub const App = struct {
             }
             const s = h.server;
             for (s.sessions.items) |*session| {
+                const session_view = s.sessionView(session.id);
+                if (a.agents_only) {
+                    // Keep the heading even when folded, but omit sessions without agents.
+                    const v = session_view orelse continue;
+                    for (v.windows) |*w| {
+                        if (hasAgent(s, w)) break;
+                    } else continue;
+                }
                 const collapsed = a.collapsed.contains(session.id);
                 plan.append(gpa, .{
                     .kind = .session,
@@ -2113,38 +2162,35 @@ pub const App = struct {
                     .key = hashParts(&.{ "session", h.page, session.id, if (collapsed) "folded" else "open", if (above) "above" else "beside" }),
                 }) catch return;
                 if (above or collapsed) continue;
-                const v = s.sessionView(session.id) orelse continue;
-                if (settings.current.group_spawned_windows) {
-                    const first = plan.items.len;
-                    planWindows(plan, h, session, v, null, 0) catch return;
-                    treeLines(plan.items[first..]);
-                    continue;
-                }
-                for (v.windows) |*w| plan.append(gpa, .{
-                    .kind = .window,
-                    .host = h,
-                    .session = session,
-                    .view = v,
-                    .window = w,
-                    .key = hashParts(&.{ "window", h.page, session.id, w.id }),
-                }) catch return;
+                const v = session_view orelse continue;
+                const first = plan.items.len;
+                a.planWindows(plan, h, session, v, null, 0) catch return;
+                treeLines(plan.items[first..]);
             }
         }
     }
 
     /// A session's windows opened from `parent`, or with null those at the top, each followed
     /// by the windows opened from it unless they are folded away under it.
-    fn planWindows(plan: *std.ArrayList(RowPlan), h: *Host, session: *const server_mod.Session, v: *const view.SessionView, parent: ?[]const u8, depth: u8) !void {
+    fn planWindows(a: *App, plan: *std.ArrayList(RowPlan), h: *Host, session: *const server_mod.Session, v: *const view.SessionView, parent: ?[]const u8, depth: u8) !void {
+        const grouped = settings.current.group_spawned_windows;
         for (v.windows) |*w| {
-            const up = shownParent(v, w.id);
-            if (parent) |p| {
-                if (up == null or !std.mem.eql(u8, up.?, p)) continue;
-            } else if (up != null) continue;
-            const kids = descendants(v, w.id);
+            if (grouped) {
+                var up = lineage.shownParent(v, w.id);
+                // A filtered-out parent has no fold button. Nest under the nearest visible one.
+                if (a.agents_only) while (up) |id| {
+                    if (hasAgent(h.server, v.window(id).?)) break;
+                    up = lineage.shownParent(v, id);
+                };
+                if (parent) |p| {
+                    if (!eqlOpt(up, p)) continue;
+                } else if (up != null) continue;
+            }
+            if (a.agents_only and !hasAgent(h.server, w)) continue;
+            const kids = if (grouped) descendants(v, w.id) else 0;
             const folded = kids > 0 and lineage.isFolded(w.id);
-            var buf: [32]u8 = undefined;
-            const shape = std.fmt.bufPrint(&buf, "{d} {d} {d}", .{ depth, kids, @intFromBool(folded) }) catch "";
-            try plan.append(gpa, .{
+            const key = hashParts(&.{ "window", h.page, session.id, w.id, std.mem.asBytes(&depth), std.mem.asBytes(&kids), std.mem.asBytes(&folded) });
+            var want: RowPlan = .{
                 .kind = .window,
                 .host = h,
                 .session = session,
@@ -2153,48 +2199,30 @@ pub const App = struct {
                 .depth = depth,
                 .kids = kids,
                 .collapsed = folded,
-                .key = hashParts(&.{ "window", h.page, session.id, w.id, shape }),
-            });
-            if (!folded) try planWindows(plan, h, session, v, w.id, depth +| 1);
-        }
-    }
-
-    const shownParent = lineage.shownParent;
-
-    /// A session's windows in the sidebar's order while grouped: each followed by those
-    /// opened from it, unless they are folded away under it.
-    fn treeOrder(out: *std.ArrayList(*const view.Window), v: *const view.SessionView, parent: ?[]const u8) !void {
-        for (v.windows) |*w| {
-            const up = shownParent(v, w.id);
-            if (parent) |p| {
-                if (up == null or !std.mem.eql(u8, up.?, p)) continue;
-            } else if (up != null) continue;
-            try out.append(gpa, w);
-            if (!lineage.isFolded(w.id)) try treeOrder(out, v, w.id);
-        }
-    }
-
-    /// How far in an agent in window `id` sits: one step for each window it was opened from,
-    /// directly or further up, that has agents of its own to sit under.
-    fn agentDepth(s: *Server, v: *const view.SessionView, id: []const u8) u8 {
-        var depth: u8 = 0;
-        var at = shownParent(v, id);
-        var steps: usize = 0;
-        while (at) |up| : (steps += 1) {
-            if (steps > 32) break;
-            if (v.window(up)) |w| if (hasAgent(s, w)) {
-                depth +|= 1;
+                .key = key,
             };
-            at = shownParent(v, up);
+            if (a.agents_only) {
+                // Each agent still opens its own pane, but its controls act on the window.
+                for (w.layers) |l| for (l.blocks) |blk| {
+                    if (!isAgent(h.server, blk)) continue;
+                    want.block_id = blk.id;
+                    want.key = hashParts(&.{ std.mem.asBytes(&key), blk.id });
+                    try plan.append(gpa, want);
+                };
+            } else try plan.append(gpa, want);
+            if (kids > 0 and !folded) try a.planWindows(plan, h, session, v, w.id, depth +| 1);
         }
-        return depth;
+    }
+
+    fn isAgent(s: *Server, blk: view.Block) bool {
+        if (!blk.isTerminal()) return false;
+        const info = s.blockInfo(blk.id) orelse return false;
+        return info.has_status or programs.isAgent(info.program);
     }
 
     fn hasAgent(s: *Server, w: *const view.Window) bool {
         for (w.layers) |l| for (l.blocks) |blk| {
-            if (!blk.isTerminal()) continue;
-            const info = s.blockInfo(blk.id) orelse continue;
-            if (info.has_status or programs.isAgent(info.program)) return true;
+            if (isAgent(s, blk)) return true;
         };
         return false;
     }
@@ -2242,45 +2270,6 @@ pub const App = struct {
             if (later.depth < depth) return false;
         }
         return false;
-    }
-
-    /// The sidebar with the eye on: only agents, each on a row of its own with its status,
-    /// under the session it runs in. Sessions without an agent are left out.
-    fn planAgents(a: *App, plan: *std.ArrayList(RowPlan)) void {
-        const several = a.hosts.items.len > 1 and a.filter == null;
-        for (a.hosts.items) |h| {
-            if (a.filter) |f| if (f != h) continue;
-            if (several) {
-                const folded = a.folded_hosts.contains(h.page);
-                plan.append(gpa, .{ .kind = .host, .host = h, .collapsed = folded, .key = a.hostKey(h) }) catch return;
-                if (folded) continue;
-            }
-            const s = h.server;
-            for (s.sessions.items) |*session| {
-                const v = s.sessionView(session.id) orelse continue;
-                var headed = false;
-                // Grouped, an agent in a window opened from another sits under that window's
-                // agents, as the windows do; agents folded away with their window are left out.
-                const grouped = settings.current.group_spawned_windows;
-                var order: std.ArrayList(*const view.Window) = .empty;
-                defer order.deinit(gpa);
-                if (grouped) treeOrder(&order, v, null) catch return else for (v.windows) |*w| order.append(gpa, w) catch return;
-                const first = plan.items.len;
-                for (order.items) |w| for (w.layers) |l| for (l.blocks) |blk| {
-                    if (!blk.isTerminal()) continue;
-                    const info = s.blockInfo(blk.id) orelse continue;
-                    if (!info.has_status and !programs.isAgent(info.program)) continue;
-                    if (!headed) {
-                        headed = true;
-                        plan.append(gpa, .{ .kind = .session, .host = h, .session = session, .key = hashParts(&.{ "session", h.page, session.id, "agents" }) }) catch return;
-                    }
-                    const depth: u8 = if (grouped) agentDepth(s, v, w.id) else 0;
-                    var dbuf: [4]u8 = undefined;
-                    plan.append(gpa, .{ .kind = .agent, .host = h, .session = session, .view = v, .window = w, .block_id = blk.id, .depth = depth, .key = hashParts(&.{ "agent", h.page, session.id, blk.id, std.fmt.bufPrint(&dbuf, "{d}", .{depth}) catch "" }) }) catch return;
-                };
-                if (grouped) treeLines(plan.items[first..]);
-            }
-        }
     }
 
     /// What a pane's program says it is working on, or failing that the title it gave its
@@ -2371,7 +2360,7 @@ pub const App = struct {
                 a.buildRow(want);
                 if (a.row_marks.items.len > n) a.row_marks.items[n].ident = identOf(want);
             }
-            a.slideIn(plan.items, &before);
+            if (a.sidebar.as(gtk.Widget).hasCssClass("swapping") == 0) a.slideIn(plan.items, &before);
         }
         a.selectSidebarRow();
         a.paintPicks();
@@ -2382,8 +2371,7 @@ pub const App = struct {
             .session => hashParts(&.{ "session", want.host.page, want.session.?.id }),
             .host => hashParts(&.{ "host", want.host.page }),
             // Folded or not, nested or not, it is the same window.
-            .window => hashParts(&.{ "window", want.host.page, want.session.?.id, want.window.?.id }),
-            else => want.key,
+            .window => hashParts(&.{ "window", want.host.page, want.session.?.id, want.window.?.id, want.block_id }),
         };
     }
 
@@ -2522,13 +2510,13 @@ pub const App = struct {
         switch (want.kind) {
             .host => setLabel(mark.label, hostHeading(&buf, want.host)),
             .session => setLabel(mark.label, sessionHeading(&buf, want.session.?)),
-            .agent => {
-                fillAgent(mark, want.host, want.block_id);
-                if (row.*) |*r| r.tile = mark.tile;
-            },
             .window => {
-                setLabel(mark.label, rowTitle(want.host, &buf, want.window.?, want.view.?));
-                a.updateTile(mark, want.host.server, want.window.?);
+                if (want.block_id.len > 0) {
+                    fillAgent(mark, want.host, want.block_id);
+                } else {
+                    setLabel(mark.label, rowTitle(want.host, &buf, want.window.?, want.view.?));
+                    a.updateTile(mark, want.host.server, want.window.?);
+                }
                 // `rows` holds the tile too, for `refreshRows`.
                 if (row.*) |*r| r.tile = mark.tile;
             },
@@ -2611,7 +2599,7 @@ pub const App = struct {
             },
             .session => {
                 const session = want.session.?;
-                const above = settings.current.tab_position == .above;
+                const above = settings.current.tab_position == .above and !a.agents_only;
                 const sid_z = gpa.dupeSentinel(u8, session.id, 0) catch return;
                 defer gpa.free(sid_z);
                 // Tabs above the panes hold the windows; the sidebar picks the session.
@@ -2654,58 +2642,54 @@ pub const App = struct {
                 a.rows.appendAssumeCapacity(picked);
                 a.row_marks.appendAssumeCapacity(.{ .key = want.key, .label = label });
             },
-            .agent => {
-                const session_id = gpa.dupe(u8, want.session.?.id) catch return;
-                const window_id = gpa.dupe(u8, want.window.?.id) catch return gpa.free(session_id);
-                const block_id = gpa.dupe(u8, want.block_id) catch {
-                    gpa.free(session_id);
-                    return gpa.free(window_id);
-                };
-                const title = gtk.Label.new("");
-                title.setXalign(0);
-                title.setEllipsize(.end);
-                title.as(gtk.Widget).addCssClass("row-title");
-                const sub = gtk.Label.new("");
-                sub.setXalign(0);
-                sub.as(gtk.Widget).setHexpand(1);
-                sub.as(gtk.Widget).addCssClass("agent-status");
-                const when = gtk.Label.new("");
-                when.as(gtk.Widget).addCssClass("agent-status");
-                const foot = gtk.Box.new(.horizontal, 6);
-                foot.append(sub.as(gtk.Widget));
-                foot.append(when.as(gtk.Widget));
-                const text = gtk.Box.new(.vertical, 0);
-                text.as(gtk.Widget).setHexpand(1);
-                text.as(gtk.Widget).setValign(.center);
-                text.append(title.as(gtk.Widget));
-                text.append(foot.as(gtk.Widget));
-                const line = gtk.Box.new(.horizontal, 8);
-                line.append(text.as(gtk.Widget));
-                const row = gtk.ListBoxRow.new();
-                row.as(gtk.Widget).addCssClass("agent-row");
-                line.as(gtk.Widget).setHexpand(1);
-                row.setChild(withTree(want, line));
-                a.sidebar.append(row.as(gtk.Widget));
-                var mark: RowMark = .{ .key = want.key, .label = title, .line = line, .sub = sub, .when = when };
-                fillAgent(&mark, h, want.block_id);
-                a.rows.appendAssumeCapacity(.{ .host = h, .session_id = session_id, .window_id = window_id, .block_id = block_id, .label = title, .line = line, .tile = mark.tile });
-                a.row_marks.appendAssumeCapacity(mark);
-            },
             .window => {
                 const session = want.session.?;
                 const w = want.window.?;
                 const session_id = gpa.dupe(u8, session.id) catch return;
                 const window_id = gpa.dupe(u8, w.id) catch return gpa.free(session_id);
-                const item = gtk.Label.new(rowTitle(h, &buf, w, want.view.?).ptr);
+                const block_id = gpa.dupe(u8, want.block_id) catch {
+                    gpa.free(session_id);
+                    return gpa.free(window_id);
+                };
+                const row = gtk.ListBoxRow.new();
+                const item = gtk.Label.new("");
                 item.setXalign(0);
                 item.setEllipsize(.end);
                 item.as(gtk.Widget).addCssClass("row-title");
                 item.as(gtk.Widget).setHexpand(1);
                 const line = gtk.Box.new(.horizontal, 8);
                 line.as(gtk.Widget).setHexpand(1);
-                const tile = rowTile(h.server, w);
-                line.append(tile);
-                line.append(item.as(gtk.Widget));
+                var mark: RowMark = .{ .key = want.key, .label = item, .line = line };
+                if (block_id.len > 0) {
+                    row.as(gtk.Widget).addCssClass("agent-row");
+                    const sub = gtk.Label.new("");
+                    sub.setXalign(0);
+                    sub.setEllipsize(.end);
+                    sub.as(gtk.Widget).setHexpand(1);
+                    sub.as(gtk.Widget).addCssClass("agent-status");
+                    const when = gtk.Label.new("");
+                    when.setEllipsize(.end);
+                    when.as(gtk.Widget).addCssClass("agent-status");
+                    const foot = gtk.Box.new(.horizontal, 6);
+                    foot.append(sub.as(gtk.Widget));
+                    foot.append(when.as(gtk.Widget));
+                    const text = gtk.Box.new(.vertical, 0);
+                    text.as(gtk.Widget).setHexpand(1);
+                    text.as(gtk.Widget).setValign(.center);
+                    text.append(item.as(gtk.Widget));
+                    text.append(foot.as(gtk.Widget));
+                    line.append(text.as(gtk.Widget));
+                    mark.sub = sub;
+                    mark.when = when;
+                    fillAgent(&mark, h, block_id);
+                } else {
+                    item.setText(rowTitle(h, &buf, w, want.view.?).ptr);
+                    const tile = rowTile(h.server, w);
+                    line.append(tile);
+                    line.append(item.as(gtk.Widget));
+                    mark.tile = tile;
+                    mark.tile_for = tileFor(w);
+                }
                 if (want.kids > 0) {
                     // Folded, it says how many windows are tucked under it.
                     if (want.collapsed) {
@@ -2731,15 +2715,14 @@ pub const App = struct {
                 // Its hover highlight keeps clear of the row's own edge, above, below and beside.
                 more.as(gtk.Widget).setValign(.center);
                 line.append(more.as(gtk.Widget));
-                const row = gtk.ListBoxRow.new();
                 row.setChild(withTree(want, line));
-                @import("../ui/hovercard.zig").attach(row.as(gtk.Widget), item, more, h.server, session.id, w.id);
+                hovercard.attach(row, item, more, h.server, session.id, w.id);
                 // Dragged, a window goes to another place among its session's.
                 row.as(gtk.Widget).addCssClass("window-row");
                 a.dragByHeading(row.as(gtk.Widget));
                 a.sidebar.append(row.as(gtk.Widget));
-                a.rows.appendAssumeCapacity(.{ .host = h, .session_id = session_id, .window_id = window_id, .label = item, .line = line, .tile = tile });
-                a.row_marks.appendAssumeCapacity(.{ .key = want.key, .label = item, .line = line, .tile = tile, .tile_for = tileFor(w) });
+                a.rows.appendAssumeCapacity(.{ .host = h, .session_id = session_id, .window_id = window_id, .block_id = block_id, .label = item, .line = line, .tile = mark.tile });
+                a.row_marks.appendAssumeCapacity(mark);
             },
         }
     }
@@ -3153,6 +3136,8 @@ pub const App = struct {
             a.session_drag_refused = true;
             return;
         }
+        // Closing a preview can invalidate the row's last frame. Copy it for the drag first.
+        hovercard.dismiss();
         a.session_dragging = true;
         _ = drag.as(gtk.Gesture).setState(.claimed);
         reorder.update(dy);
@@ -3203,7 +3188,7 @@ pub const App = struct {
                     groups.append(gpa, .{ .first = i, .count = 1 }) catch return false;
                     a.drag_ids.append(gpa, gpa.dupe(u8, want.session.?.id) catch return false) catch return false;
                 },
-                .window, .agent => if (groups.items.len > 0) {
+                .window => if (groups.items.len > 0) {
                     groups.items[groups.items.len - 1].count += 1;
                 },
             }
@@ -3225,11 +3210,12 @@ pub const App = struct {
         if (plan[at].depth > 0) return false;
         for (plan, 0..) |want, i| {
             if (want.kind != .window or want.host != h or want.session != session) continue;
-            if (want.depth > 0) {
+            // Multiple agents in one window are one drag target, whichever row was grabbed.
+            if (want.depth > 0 or (i > 0 and plan[i - 1].window == want.window)) {
                 if (groups.items.len > 0) groups.items[groups.items.len - 1].count += 1;
                 continue;
             }
-            if (i == at) dragged = groups.items.len;
+            if (want.window == plan[at].window) dragged = groups.items.len;
             groups.append(gpa, .{ .first = i, .count = 1 }) catch return false;
             a.drag_ids.append(gpa, gpa.dupe(u8, want.window.?.id) catch return false) catch return false;
         }
@@ -3237,8 +3223,6 @@ pub const App = struct {
         if (a.drag_session) |old| gpa.free(old);
         a.drag_session = id;
         a.drag_host = .{ .host = h, .serial = h.serial };
-        // The window's card would hang beside a row that is being carried off.
-        @import("../ui/hovercard.zig").dismiss();
         return reorder.begin(a.sidebar, a.sidebar_layer, a.sidebar_scroller, groups.items, dragged, row, a.session_grab_y, .{ .ctx = a, .f = &windowDropped });
     }
 
@@ -3522,8 +3506,7 @@ pub const App = struct {
         const index = row.getIndex();
         if (index < 0 or index >= a.rows.items.len) return;
         const r = a.rows.items[@intCast(index)] orelse return;
-        // Only windows: a session's heading or an agent's pane is not picked.
-        if (r.window_id.len == 0 or r.block_id.len > 0) return;
+        if (r.window_id.len == 0) return;
         _ = g.as(gtk.Gesture).setState(.claimed);
         // Shift picks every window from the last one clicked to this one; Ctrl just this one.
         if (mods & keys.shift != 0) return a.pickRange(@intCast(index));
@@ -3549,12 +3532,12 @@ pub const App = struct {
         const from: usize = blk: {
             if (a.pick_anchor) |anchor| {
                 for (a.rows.items, 0..) |r, i| if (r) |row| {
-                    if (row.block_id.len == 0 and row.host == anchor.host.host and std.mem.eql(u8, row.window_id, anchor.window_id)) break :blk i;
+                    if (row.host == anchor.host.host and std.mem.eql(u8, row.window_id, anchor.window_id)) break :blk i;
                 };
             }
             if (a.shownRow()) |shown| {
                 const i = shown.getIndex();
-                if (i >= 0 and i < a.rows.items.len) if (a.rows.items[@intCast(i)]) |row| if (row.window_id.len > 0 and row.block_id.len == 0) {
+                if (i >= 0 and i < a.rows.items.len) if (a.rows.items[@intCast(i)]) |row| if (row.window_id.len > 0) {
                     a.setAnchor(row.host, row.window_id);
                     break :blk @intCast(i);
                 };
@@ -3568,7 +3551,7 @@ pub const App = struct {
         a.picked.clearRetainingCapacity();
         for (@min(from, to)..@max(from, to) + 1) |i| {
             const row = a.rows.items[i] orelse continue;
-            if (row.window_id.len == 0 or row.block_id.len > 0) continue;
+            if (row.window_id.len == 0 or a.pickIndex(row.host, row.window_id) != null) continue;
             const sid = gpa.dupe(u8, row.session_id) catch continue;
             const wid = gpa.dupe(u8, row.window_id) catch {
                 gpa.free(sid);
@@ -3623,7 +3606,7 @@ pub const App = struct {
         }
         for (a.rows.items, 0..) |r, k| {
             const widget = (a.sidebar.getRowAtIndex(@intCast(k)) orelse continue).as(gtk.Widget);
-            const on = if (r) |row| row.window_id.len > 0 and row.block_id.len == 0 and a.pickIndex(row.host, row.window_id) != null else false;
+            const on = if (r) |row| row.window_id.len > 0 and a.pickIndex(row.host, row.window_id) != null else false;
             if (on) widget.addCssClass("picked") else widget.removeCssClass("picked");
         }
         const bar = a.pick_bar orelse return;
@@ -3636,7 +3619,7 @@ pub const App = struct {
             // Windows folded away under a picked window close with it, and are counted.
             const tucked = n - a.picked.items.len;
             const text = if (tucked > 0)
-                std.fmt.bufPrintSentinel(&buf, "{d} picked, {d} folded under them", .{ a.picked.items.len, tucked }, 0) catch ""
+                std.fmt.bufPrintSentinel(&buf, "{d} + {d} folded", .{ a.picked.items.len, tucked }, 0) catch ""
             else
                 std.fmt.bufPrintSentinel(&buf, "{d} picked", .{n}, 0) catch "";
             a.pick_label.setText(text.ptr);
@@ -5428,7 +5411,7 @@ pub const App = struct {
         var end: usize = 0;
         for (a.rows.items, 0..) |r, i| {
             const row = r orelse continue;
-            if (row.window_id.len == 0 or row.block_id.len > 0 or !std.mem.eql(u8, row.session_id, session_id)) continue;
+            if (row.window_id.len == 0 or !std.mem.eql(u8, row.session_id, session_id)) continue;
             if (first == null) first = i;
             end = i + 1;
         }
@@ -5447,9 +5430,11 @@ pub const App = struct {
         const head = for (plan.items, 0..) |want, i| {
             if (want.kind == .window and std.mem.eql(u8, want.window.?.id, window_id)) break i;
         } else return .{ 0, 0 };
-        var end = head + 1;
-        while (end < plan.items.len and plan.items[end].kind == .window and plan.items[end].depth > plan.items[head].depth) end += 1;
-        return .{ head + 1, end };
+        var first = head + 1;
+        while (first < plan.items.len and plan.items[first].window == plan.items[head].window) first += 1;
+        var end = first;
+        while (end < plan.items.len and plan.items[end].depth > plan.items[head].depth) end += 1;
+        return .{ first, end };
     }
 
     /// Where the rows under a host's heading are in the sidebar: the first, and one past the
@@ -6348,7 +6333,7 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
             if (a.split.getSidebar()) |sb| std.log.info("sidebar was {d} wide (asked {d:.0})", .{ sb.getWidth(), a.split.getMaxSidebarWidth() });
             a.setSidebarWidth(std.fmt.parseFloat(f64, it.next() orelse "250") catch 250);
         } else if (std.mem.eql(u8, cmd, "hovercard")) {
-            @import("../ui/hovercard.zig").showLast();
+            hovercard.showLast();
         } else if (std.mem.eql(u8, cmd, "line")) {
             ws.simulateLine();
         } else if (std.mem.eql(u8, cmd, "divider")) {
@@ -6600,7 +6585,7 @@ fn takeShot(_: ?*anyopaque) callconv(.c) c_int {
         }
     }
     // A hover card is a window of its own, so it gets a picture of its own beside the first.
-    if (@import("../ui/hovercard.zig").visibleCard() orelse @import("../ui/peek.zig").visible()) |cw| {
+    if (hovercard.visibleCard() orelse @import("../ui/peek.zig").visible()) |cw| {
         const cp = gtk.WidgetPaintable.new(cw);
         defer cp.as(gobject.Object).unref();
         const cs = gtk.Snapshot.new();

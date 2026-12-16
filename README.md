@@ -108,6 +108,11 @@ The overview and the agent board are off until you switch them on in Settings, u
 Developer. The overview is in the command palette too, and has a button at the foot of the
 sidebar.
 
+The sidebar's eye button shows only agents. Click an agent to focus its pane. As in the
+full sidebar, Ctrl-click picks a window, Shift-click picks a range, and dragging moves a
+window. Agents sharing a window are picked and moved together. With **Group spawned
+windows** on, closing picked windows also closes the windows folded under them.
+
 Under **Developer → Agent Board → Subagents**, **Flat** (the default) gives each agent a
 card. **Grouped** lists local subagents under the agent that opened their windows. Click
 the subagent count or press `z` to fold or expand the list. Click a row or press Enter

@@ -8,6 +8,8 @@ const glib = @import("glib");
 const gobject = @import("gobject");
 const gtk = @import("gtk");
 const gdk = @import("gdk");
+const graphene = @import("graphene");
+const adw = @import("adw");
 const cairo = @import("cairo");
 const pango = @import("pango");
 const pangocairo = @import("pangocairo");
@@ -37,7 +39,12 @@ const max_panes = 8;
 /// One card serves every row; it sits beside whichever row the pointer is on.
 var card: ?*gtk.Popover = null;
 var timer: c_uint = 0;
-var waiting: ?*Ctx = null;
+var hovered: ?*Ctx = null;
+var current: ?*Ctx = null;
+var slide_tick: c_uint = 0;
+var slide_start: i64 = 0;
+var slide_from: c_int = 0;
+var destination: gdk.Rectangle = undefined;
 var closing: c_uint = 0;
 /// While the card fades on its way out (`popmotion.leave`).
 var fading: c_uint = 0;
@@ -53,7 +60,7 @@ pub const Go = struct {
 pub var go: ?Go = null;
 
 const Ctx = struct {
-    row: *gtk.Widget,
+    row: *gtk.ListBoxRow,
     /// The row's own name for the window, which heads the card. It lives as long as the row.
     title: *gtk.Label,
     /// The row's "•••" menu, which the card keeps out of the way of.
@@ -64,7 +71,7 @@ const Ctx = struct {
 };
 
 /// Makes `row` show the card for one window of a session while the pointer rests on it.
-pub fn attach(row: *gtk.Widget, title: *gtk.Label, menu: *gtk.MenuButton, server: *Server, session_id: []const u8, window_id: []const u8) void {
+pub fn attach(row: *gtk.ListBoxRow, title: *gtk.Label, menu: *gtk.MenuButton, server: *Server, session_id: []const u8, window_id: []const u8) void {
     const ctx = gpa.create(Ctx) catch return;
     const sid = gpa.dupe(u8, session_id) catch return gpa.destroy(ctx);
     const wid = gpa.dupe(u8, window_id) catch {
@@ -77,7 +84,7 @@ pub fn attach(row: *gtk.Widget, title: *gtk.Label, menu: *gtk.MenuButton, server
     const motion = gtk.EventControllerMotion.new();
     _ = gtk.EventControllerMotion.signals.enter.connect(motion, *Ctx, &entered, ctx, .{});
     _ = gtk.EventControllerMotion.signals.leave.connect(motion, *Ctx, &left, ctx, .{});
-    row.addController(motion.as(gtk.EventController));
+    row.as(gtk.Widget).addController(motion.as(gtk.EventController));
     _ = gtk.Widget.signals.destroy.connect(row, *Ctx, &rowGone, ctx, .{});
     last = ctx;
 }
@@ -95,36 +102,65 @@ pub fn showLast() void {
     if (last) |ctx| show(ctx);
 }
 
+fn nearby(from: c_int, to: c_int) bool {
+    return from >= 0 and to >= 0 and @abs(to - from) <= 3;
+}
+
+test "hover card glides at most three rows in either direction" {
+    try std.testing.expect(nearby(6, 3) and nearby(6, 9));
+    try std.testing.expect(!nearby(6, 2) and !nearby(6, 10));
+    try std.testing.expect(!nearby(-1, 0));
+}
+
 fn entered(_: *gtk.EventControllerMotion, _: f64, _: f64, ctx: *Ctx) callconv(.c) void {
-    stay();
-    // Back on the row its card is beside, as from the card itself: it is already showing.
-    if (visibleCard()) |c| if (c.getParent() == ctx.row) return;
+    if (@import("reorder.zig").busy()) return;
+    hovered = ctx;
+    schedule(switch_ms);
+}
+
+/// Keep the card anchored to the viewport while rows pass under the pointer. Even kinetic
+/// scrolling changes the adjustment, so only the row at rest builds a new preview.
+pub fn scrolled(_: *gtk.Adjustment, _: ?*anyopaque) callconv(.c) void {
+    if (hovered == null) return;
+    stopSlide();
+    schedule(110);
+}
+
+fn schedule(pause: c_uint) void {
+    const ctx = hovered orelse return;
     cancel();
-    waiting = ctx;
-    // Once one card is up, the next follows the pointer almost at once rather than blinking out
-    // and making it wait again.
-    timer = glib.timeoutAdd(if (visibleCard() != null) switch_ms else delay_ms, &fire, null);
+    var delay: c_uint = delay_ms;
+    if (current) |from| {
+        if (nearby(from.row.getIndex(), ctx.row.getIndex())) {
+            stay();
+            delay = pause;
+        } else {
+            fade();
+            delay = popmotion.leave_ms + switch_ms;
+        }
+    }
+    timer = glib.timeoutAdd(delay, &fire, null);
 }
 
 fn menuToggled(_: *gtk.MenuButton, _: *gobject.ParamSpec, ctx: *Ctx) callconv(.c) void {
     if (ctx.menu.getActive() == 0) return;
-    if (waiting == ctx) cancel();
-    hide(ctx.row);
+    dismiss();
 }
 
 fn left(_: *gtk.EventControllerMotion, ctx: *Ctx) callconv(.c) void {
-    if (waiting == ctx) cancel();
+    if (hovered != ctx) return;
+    hovered = null;
+    cancel();
     leaveSoon();
 }
 
-fn rowGone(row: *gtk.Widget, ctx: *Ctx) callconv(.c) void {
-    if (waiting == ctx) cancel();
+fn rowGone(_: *gtk.ListBoxRow, ctx: *Ctx) callconv(.c) void {
+    if (hovered == ctx) {
+        hovered = null;
+        cancel();
+    }
     if (last == ctx) last = null;
-    // The card must not go down with a row it happens to sit beside.
-    if (card) |c| if (c.as(gtk.Widget).getParent() == row) {
-        c.popdown();
-        c.as(gtk.Widget).unparent();
-    };
+    if (current == ctx) dismiss();
     gpa.free(ctx.session_id);
     gpa.free(ctx.window_id);
     gpa.destroy(ctx);
@@ -132,26 +168,31 @@ fn rowGone(row: *gtk.Widget, ctx: *Ctx) callconv(.c) void {
 
 /// Puts the card away at once, and forgets a row the pointer was resting on.
 pub fn dismiss() void {
+    hovered = null;
     cancel();
     stay();
+    close();
+}
+
+fn close() void {
+    stopSlide();
+    current = null;
     over_card = false;
-    if (card) |c| c.popdown();
+    if (card) |c| {
+        c.popdown();
+        if (c.as(gtk.Widget).getParent() != null) c.as(gtk.Widget).unparent();
+    }
 }
 
 fn cancel() void {
     if (timer != 0) _ = glib.Source.remove(timer);
     timer = 0;
-    waiting = null;
-}
-
-fn hide(row: *gtk.Widget) void {
-    const c = card orelse return;
-    if (c.as(gtk.Widget).getParent() == row) c.popdown();
 }
 
 /// The pointer left the row or the card: the card goes unless the pointer reaches the other
 /// of the two in time.
 fn leaveSoon() void {
+    if (current == null or fading != 0 or hovered != null) return;
     stay();
     closing = glib.timeoutAdd(grace_ms, &leaveFire, null);
 }
@@ -168,16 +209,22 @@ fn stay() void {
 
 fn leaveFire(_: ?*anyopaque) callconv(.c) c_int {
     closing = 0;
-    if (over_card or visibleCard() == null) return 0;
-    const c = card orelse return 0;
+    if (!over_card) fade();
+    return 0;
+}
+
+fn fade() void {
+    if (fading != 0) return;
+    const c = card orelse return;
+    stay();
+    stopSlide();
     popmotion.leave(c);
     fading = glib.timeoutAdd(popmotion.leave_ms, &faded, null);
-    return 0;
 }
 
 fn faded(_: ?*anyopaque) callconv(.c) c_int {
     fading = 0;
-    if (card) |c| c.popdown();
+    close();
     return 0;
 }
 
@@ -193,9 +240,7 @@ fn cardLeft(_: *gtk.EventControllerMotion, _: ?*anyopaque) callconv(.c) void {
 
 fn fire(_: ?*anyopaque) callconv(.c) c_int {
     timer = 0;
-    const ctx = waiting orelse return 0;
-    waiting = null;
-    show(ctx);
+    if (hovered) |ctx| show(ctx);
     return 0;
 }
 
@@ -299,11 +344,35 @@ fn gather(al: std.mem.Allocator, ctx: *const Ctx, w: *const view.Window) []Pane 
     return panes.items;
 }
 
+fn stopSlide() void {
+    if (slide_tick != 0) card.?.as(gtk.Widget).removeTickCallback(slide_tick);
+    slide_tick = 0;
+}
+
+fn slide(_: *gtk.Widget, clock: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int {
+    const elapsed: f64 = @floatFromInt(clock.getFrameTime() - slide_start);
+    const remaining = std.math.clamp(1 - elapsed / 140_000, 0, 1);
+    var at = destination;
+    const distance: f64 = @floatFromInt(slide_from - at.f_y);
+    at.f_y += @intFromFloat(@round(distance * remaining * remaining * remaining));
+    card.?.setPointingTo(&at);
+    if (remaining > 0) return 1;
+    slide_tick = 0;
+    return 0;
+}
+
 fn show(ctx: *Ctx) void {
     if (!ctx.server.isLive()) return;
     if (ctx.menu.getActive() != 0) return;
     const v = ctx.server.sessionView(ctx.session_id) orelse return;
     const w = v.window(ctx.window_id) orelse return;
+    const row = ctx.row.as(gtk.Widget);
+    const anchor = row.getAncestor(gtk.ScrolledWindow.getGObjectType()) orelse return;
+    var bounds: graphene.Rect = undefined;
+    if (row.computeBounds(anchor, &bounds) == 0) return;
+    const y: c_int = @intFromFloat(@round(bounds.f_origin.f_y));
+    const height: c_int = @intFromFloat(@round(bounds.f_size.f_height));
+    if (y + height <= 0 or y >= anchor.getHeight()) return dismiss();
     const c = card orelse blk: {
         const made = gtk.Popover.new();
         _ = made.as(gobject.Object).refSink();
@@ -324,13 +393,23 @@ fn show(ctx: *Ctx) void {
         break :blk made;
     };
     const cw = c.as(gtk.Widget);
-    if (cw.getParent() != ctx.row) {
-        // Moving from one row to the next it is there at once: it only changes place.
-        if (cw.getMapped() != 0) popmotion.skipNext(c);
-        if (cw.getParent() != null) cw.unparent();
-        cw.setParent(ctx.row);
-    }
+    if (cw.getParent() == null) cw.setParent(anchor);
     stay();
+    stopSlide();
+    destination = .{
+        .f_x = @intFromFloat(@round(bounds.f_origin.f_x)),
+        .f_y = @max(0, y),
+        .f_width = @intFromFloat(@round(bounds.f_size.f_width)),
+        .f_height = height,
+    };
+    var origin: gdk.Rectangle = undefined;
+    if (cw.getMapped() != 0 and c.getPointingTo(&origin) != 0 and origin.f_y != destination.f_y and adw.getEnableAnimations(cw) != 0) {
+        slide_from = origin.f_y;
+        slide_start = glib.getMonotonicTime();
+        slide_tick = cw.addTickCallback(&slide, null, null);
+    } else c.setPointingTo(&destination);
+    if (current == ctx and cw.getMapped() != 0) return;
+    current = ctx;
     over_card = false;
 
     // The new card's own things, kept until the next card takes its place.
@@ -348,7 +427,7 @@ fn show(ctx: *Ctx) void {
     c.setChild(box.as(gtk.Widget));
     if (shown) |*old| old.deinit();
     shown = arena;
-    c.popup();
+    if (cw.getMapped() == 0) c.popup();
 }
 
 /// How wide the card's text may run before it is cut short, in characters.
@@ -394,10 +473,6 @@ fn clicked(_: *gtk.Button, t: *Target) callconv(.c) void {
 }
 
 fn activate(t: *const Target) void {
-    // The card goes first: going to the pane builds the sidebar again, and the row with it.
-    over_card = false;
-    stay();
-    cancel();
     const g = go orelse return;
     // Its own copies, since the card's are freed with the card.
     var ids: [3][256]u8 = undefined;
@@ -409,7 +484,7 @@ fn activate(t: *const Target) void {
         h.* = buf[0..p.len];
     }
     const server = t.server;
-    if (card) |c| c.popdown();
+    dismiss();
     g.f(g.ctx, server, held[0], held[1], held[2]);
 }
 

@@ -92,6 +92,7 @@ pub fn main(init: std.process.Init) !void {
 }
 
 test {
+    _ = App;
     _ = @import("app/awake.zig");
     _ = @import("rex/ws.zig");
     _ = @import("rex/ssh.zig");
@@ -112,6 +113,7 @@ test {
     _ = @import("terminal/paths.zig");
     _ = @import("ui/preview.zig");
     _ = @import("ui/peek.zig");
+    _ = @import("ui/hovercard.zig");
     _ = @import("ui/pdf.zig");
     _ = @import("ui/fetch.zig");
     _ = @import("ui/highlight.zig");
