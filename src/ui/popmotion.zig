@@ -28,11 +28,6 @@ pub fn stay(pop: *gtk.Popover) void {
     pop.as(gtk.Widget).addCssClass("shown");
 }
 
-/// The next time it shows, it is there at once, as when the hover card moves to another row.
-pub fn skipNext(pop: *gtk.Popover) void {
-    pop.as(gtk.Widget).addCssClass("instant");
-}
-
 fn mapped(w: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     // Which way it opens, for the way it grows: from the side nearest what opened it.
     const side: [:0]const u8 = switch (gtk.Popover.getPosition(@ptrCast(w))) {
@@ -44,8 +39,7 @@ fn mapped(w: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
     };
     for ([_][:0]const u8{ "from-top", "from-bottom", "from-left", "from-right" }) |c| w.removeCssClass(c.ptr);
     w.addCssClass(side.ptr);
-    if (w.hasCssClass("instant") != 0 or adw.getEnableAnimations(w) == 0) {
-        w.removeCssClass("instant");
+    if (adw.getEnableAnimations(w) == 0) {
         w.addCssClass("shown");
         return;
     }
@@ -60,6 +54,5 @@ fn reveal(w: *gtk.Widget, _: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int
 }
 
 fn unmapped(w: *gtk.Widget, _: ?*anyopaque) callconv(.c) void {
-    // Ready to come in again the next time, unless it is to be there at once.
-    if (w.hasCssClass("instant") == 0) w.removeCssClass("shown");
+    w.removeCssClass("shown");
 }
