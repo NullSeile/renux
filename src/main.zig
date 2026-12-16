@@ -100,6 +100,7 @@ test {
     _ = @import("rex/control.zig");
     _ = @import("util/json.zig");
     _ = @import("rex/view.zig");
+    _ = @import("rex/lineage.zig");
     _ = @import("rex/stream.zig");
     _ = @import("rex/server.zig");
     _ = @import("rex/updates.zig");
@@ -123,6 +124,8 @@ test {
     _ = @import("icons/blockicon.zig");
     _ = @import("ui/palette.zig");
     _ = @import("ui/overview.zig");
+    _ = @import("ui/board.zig");
+    _ = @import("ui/board_git.zig");
     _ = @import("ui/reorder.zig");
     _ = @import("ui/sidebar_tools.zig");
     _ = @import("settings/settings.zig");

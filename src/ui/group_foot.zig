@@ -1,5 +1,5 @@
-//! The "By session" and "By host" buttons at the foot of the agent board and of the overview.
-//! One pair serves both and lies over them, so going from one to the other leaves the buttons
+//! The grouping buttons at the foot of the agent board and of the overview.
+//! One set serves both and lies over them, so going from one to the other leaves the buttons
 //! where they are: only what they are pressed for follows the view, each keeping its own way
 //! of grouping. They come in as the first of the two opens and go as the last one closes.
 const std = @import("std");
@@ -12,8 +12,8 @@ const gpa = std.heap.c_allocator;
 pub const GroupFoot = struct {
     app: *app_mod.App,
     box: *gtk.Box,
-    /// By session and by host, in the order of `settings.Grouping` after none.
-    buttons: [2]*gtk.ToggleButton = undefined,
+    /// In the order of `settings.Grouping` after none.
+    buttons: [3]*gtk.ToggleButton = undefined,
     /// The view the buttons group now. While it is none they are fading out as they were.
     view: View = .none,
     /// Set while the buttons are made to show a view's grouping, so their toggles do nothing.
@@ -30,7 +30,7 @@ pub const GroupFoot = struct {
         w.setHalign(.end);
         w.setValign(.end);
         w.setCanTarget(0);
-        for (&f.buttons, [_][:0]const u8{ "By session", "By host" }) |*slot, name| {
+        for (&f.buttons, [_][:0]const u8{ "By session", "By host", "By project" }) |*slot, name| {
             const button = gtk.ToggleButton.newWithLabel(name.ptr);
             button.as(gtk.Widget).addCssClass("pill");
             button.as(gtk.Widget).addCssClass("overview-button");
@@ -65,13 +65,15 @@ pub const GroupFoot = struct {
         const grouping = f.inUse() orelse return;
         f.syncing = true;
         defer f.syncing = false;
+        const project = f.buttons[@backingInt(settings.Grouping.project) - 1];
+        project.as(gtk.Widget).setVisible(@intFromBool(f.view == .board and settings.current.board_projects));
         for (f.buttons, 1..) |button, i| button.setActive(@intFromBool(@backingInt(grouping) == i));
     }
 
     fn inUse(f: *GroupFoot) ?settings.Grouping {
         return switch (f.view) {
             .none => null,
-            .board => settings.current.board_grouping,
+            .board => settings.boardGrouping(),
             .overview => settings.current.overview_grouping,
         };
     }

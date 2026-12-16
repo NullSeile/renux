@@ -15,6 +15,7 @@ const adw = @import("adw");
 const server_mod = @import("../rex/server.zig");
 const updates = @import("../rex/updates.zig");
 const view = @import("../rex/view.zig");
+const lineage = @import("../rex/lineage.zig");
 const termview = @import("../terminal/termview.zig");
 const programs = @import("../icons/programs.zig");
 const Server = server_mod.Server;
@@ -43,7 +44,7 @@ const css =
     \\.close-session-confirmation button:focus { outline: 2px solid @window_fg_color; outline-offset: -3px; }
     \\.carry-ghost { background-color: mix(@view_bg_color, @window_fg_color, 0.1); border: 1.5px solid alpha(@accent_bg_color, 0.9); border-radius: 10px; box-shadow: 0 5px 18px alpha(black, 0.35); }
     \\.font-preview { padding: 12px 14px; }
-    \\.hover-card > contents { padding: 8px; border-radius: 13px; min-width: 250px; }
+    \\.hover-card > contents { padding: 8px; border-radius: 14px; min-width: 250px; }
     \\.hover-heading { margin: 3px 7px 3px 7px; }
     \\.hover-title { font-weight: 700; }
     \\.hover-name { font-weight: 500; }
@@ -94,22 +95,43 @@ const css =
     \\.board-card { background-color: mix(@view_bg_color, @window_fg_color, 0.05); border-radius: 10px; padding: 10px 12px; font-weight: 400; box-shadow: inset 0 0 0 1px @renux_stroke_subtle, 0 1px 4px alpha(black, 0.12); transition: background-color 140ms ease-out, box-shadow 140ms ease-out; }
     \\.board-card:hover { background-color: mix(@view_bg_color, @window_fg_color, 0.09); box-shadow: inset 0 0 0 1px alpha(@window_fg_color, 0.22), 0 3px 10px alpha(black, 0.2); }
     \\.board-card.attention { box-shadow: inset 0 0 0 1px alpha(@warning_color, 0.6), 0 1px 4px alpha(black, 0.12); }
-    \\.board-card:focus-visible { outline: 2px solid alpha(@accent_bg_color, 0.85); outline-offset: -2px; }
+    \\.board.keyboard .board-card:focus-within { outline: 2px solid alpha(@accent_bg_color, 0.85); outline-offset: -2px; }
+    \\.board-card-open { padding: 0; min-height: 0; min-width: 0; background: none; box-shadow: none; outline: none; font-weight: 400; }
     \\.board-card-title { font-weight: 600; }
+    \\.board.compact .board-card { padding: 5px 9px; border-radius: 8px; }
+    \\.board.compact .board-card-title { font-size: 0.94em; }
+    \\.board.compact .board-card-progress { margin: 0; }
+    \\.board-added { color: mix(@success_color, @window_fg_color, 0.28); }
+    \\.board-removed, .board-card .agent-status.failed { color: mix(@error_color, @window_fg_color, 0.28); }
     \\.board-card-message { color: @renux_secondary; font-size: 0.92em; }
     \\.board-card-meta { color: @renux_secondary; font-size: 0.82em; }
+    \\.board-card-pr { font-size: 0.82em; min-height: 0; min-width: 0; padding: 0 2px; margin: 0; }
     \\.board-card-progress { margin: 2px 0; }
+    \\.board-group { margin-top: 4px; padding-top: 3px; border-top: 1px solid @renux_stroke_subtle; }
+    \\.board-fold, .board-child { padding: 0 3px 0 0; min-height: 28px; min-width: 0; border-radius: 6px; }
+    \\.board-fold { font-weight: 600; font-size: 0.92em; }
+    \\.board-child { font-weight: 400; font-size: 0.92em; }
+    \\.board-child-mark { color: @renux_secondary; font-size: 0.75em; }
+    \\.board-child.running .board-child-mark { color: #468afa; }
+    \\.board-child.done { opacity: 0.72; }
+    \\.board-child.done .board-child-mark { color: mix(@success_color, @window_fg_color, 0.28); font-size: 1em; font-weight: 700; }
+    \\.board-child .tree-v { margin-left: 7px; box-shadow: none; }
+    \\.board.compact .board-child, .board.compact .board-fold { min-height: 24px; }
+    \\.board.keyboard .board-child:focus { background-color: alpha(@accent_bg_color, 0.18); }
     \\.board-card.arrived { animation: board-arrive 320ms cubic-bezier(0.2, 0.9, 0.3, 1.1); }
     \\@keyframes board-arrive { from { opacity: 0; transform: translateY(10px) scale(0.96); } to { opacity: 1; transform: none; } }
     \\.divider-line { border-radius: 99px; background-color: alpha(@accent_bg_color, 0.85); opacity: 0; transition: opacity 140ms ease-out; }
     \\.divider-line.shown { opacity: 1; transition: opacity 90ms ease-out 60ms; }
     \\.drop-target { background-color: alpha(@accent_bg_color, 0.16); border: 1.5px solid alpha(@accent_bg_color, 0.8); border-radius: 9px; color: @accent_color; }
-    \\.peek > contents { padding: 12px; border-radius: 16px; animation: peek-in 400ms linear; }
-    \\.peek.leaving > contents { animation: peek-out 200ms linear forwards; }
-    \\/* Opens the way a new pane's card does: from a little smaller, on the same spring, fading in.
-    \\   It closes the same way backwards, less the last stretch of the spring, where nothing can be seen to move. */
-    \\@keyframes peek-in { 0% { opacity: 0; transform: scale(0.92); } 12.5% { opacity: 0.5; transform: scale(0.941); } 25% { opacity: 0.75; transform: scale(0.968); } 37.5% { opacity: 0.88; transform: scale(0.984); } 50% { opacity: 0.94; transform: scale(0.993); } 75% { opacity: 0.985; transform: scale(0.999); } 100% { opacity: 1; transform: none; } }
-    \\@keyframes peek-out { 0% { opacity: 1; transform: none; } 25% { opacity: 0.88; transform: scale(0.984); } 50% { opacity: 0.75; transform: scale(0.968); } 75% { opacity: 0.5; transform: scale(0.941); } 100% { opacity: 0; transform: scale(0.92); } }
+    \\.peek > contents { padding: 12px; border-radius: 14px; }
+    \\/* Every pop-up comes in from a little smaller and a few points toward what opened it, fading in, and
+    \\   goes faster than it came (`popmotion.zig`). Small and quick, so it never gets in the way. */
+    \\popover.pop > contents { opacity: 0; transform: scale(0.97); transition: opacity 110ms ease-in, transform 110ms ease-in; }
+    \\popover.pop.from-top > contents { transform-origin: top; transform: translateY(-4px) scale(0.97); }
+    \\popover.pop.from-bottom > contents { transform-origin: bottom; transform: translateY(4px) scale(0.97); }
+    \\popover.pop.from-left > contents { transform-origin: left; transform: translateX(-6px) scale(0.97); }
+    \\popover.pop.from-right > contents { transform-origin: right; transform: translateX(6px) scale(0.97); }
+    \\popover.pop.shown.shown > contents { opacity: 1; transform: none; transition: opacity 140ms ease-out, transform 180ms cubic-bezier(0.22, 1, 0.36, 1); }
     \\.peek-head { padding: 2px 4px 0 4px; }
     \\.peek-body { background-color: @view_bg_color; border-radius: 10px; }
     \\.peek-rows { padding: 8px 0; }
@@ -124,9 +146,7 @@ const css =
     \\.peek button { padding: 5px 7px 5px 14px; border-radius: 9px; }
     \\.peek-key { font-family: monospace; font-size: 0.8em; padding: 2px 7px; border-radius: 6px; background-color: alpha(currentColor, 0.14); }
     \\.sidebar-header { min-height: 52px; padding: 0 8px; }
-    \\.renux-sidebar list { background: none; padding: 2px 0 8px 8px; }
-    \\window.sidebar-end .renux-sidebar list { padding: 2px 8px 8px 0; }
-    \\window.tight .renux-sidebar list { padding: 2px 8px 8px 8px; }
+    \\.renux-sidebar list { background: none; padding: 2px 8px 8px 8px; }
     \\.renux-sidebar list > row { border-radius: 8px; min-height: 30px; padding: 0 5px 0 8px; margin: 0 0 3px 0; }
     \\.renux-sidebar list > row:selected { background-color: alpha(@window_fg_color, 0.09); box-shadow: 0 1px 3px alpha(black, 0.14); }
     \\.renux-sidebar list > row { transition: transform 220ms cubic-bezier(0.2, 0.9, 0.3, 1), background-color 120ms ease-out; }
@@ -144,6 +164,18 @@ const css =
     \\.row-more { opacity: 0; }
     \\.row-more, .row-more > button { min-height: 20px; min-width: 24px; padding: 0; margin: 0; border-radius: 6px; }
     \\row:hover .row-more, row:selected .row-more { opacity: 0.6; }
+    \\.window-fold { opacity: 0; min-height: 20px; min-width: 22px; padding: 0; margin: 0; border-radius: 6px; transition: opacity 140ms ease-out; }
+    \\row:hover .window-fold, row:selected .window-fold, .window-fold.folded { opacity: 0.6; }
+    \\row .window-fold:hover { opacity: 1; }
+    \\.renux-sidebar list > row.picked { background-color: alpha(@accent_bg_color, 0.16); box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.35); }
+    \\.renux-sidebar list > row.picked:hover { background-color: alpha(@accent_bg_color, 0.22); }
+    \\.pick-bar { padding: 8px 12px 0 12px; }
+    \\.pick-bar .pick-count { font-size: 0.9em; color: @renux_secondary; }
+    \\.pick-bar button { min-height: 28px; padding: 0 12px; border-radius: 99px; }
+    \\.tree-col { min-width: 18px; }
+    \\.tree-v { min-width: 1px; margin-left: 9px; background-color: alpha(@window_fg_color, 0.16); box-shadow: 0 -3px 0 0 alpha(@window_fg_color, 0.16); }
+    \\.tree-h { min-width: 8px; min-height: 1px; background-color: alpha(@window_fg_color, 0.16); }
+    \\.spawn-count { font-size: 0.8em; font-feature-settings: "tnum"; color: @renux_secondary; padding: 0 6px; border-radius: 99px; background-color: alpha(@window_fg_color, 0.08); }
     \\.session-heading { font-size: 0.82em; color: @renux_secondary; }
     \\.renux-sidebar list > row.session-row { min-height: 22px; margin-top: 8px; padding: 0 2px 0 8px; background: none; }
     \\.renux-sidebar list > row.host-row { min-height: 22px; margin-top: 12px; padding: 0 2px 0 8px; background: none; }
@@ -215,28 +247,35 @@ const css =
     \\.palette { padding: 12px; }
     \\.palette-category { color: @renux_secondary; font-size: 0.85em; }
     \\.palette-keys { font-family: monospace; font-size: 0.85em; color: @renux_secondary; background-color: alpha(@window_fg_color, 0.07); border-radius: 5px; padding: 1px 6px; }
-    \\.activity-panel { background-color: @popover_bg_color; border-radius: 12px; box-shadow: 0 10px 34px alpha(black, 0.42), inset 0 0 0 1px alpha(@window_fg_color, 0.08); }
+    \\.activity-panel { background-color: @popover_bg_color; border-radius: 12px; box-shadow: 0 10px 34px alpha(black, 0.42), inset 0 0 0 1px @renux_stroke_subtle; }
     \\.activity-panel { opacity: 0; transform: translateX(28px); transition: opacity 130ms ease-in, transform 150ms ease-in; }
     \\.activity-panel.shown { opacity: 1; transform: none; transition: opacity 150ms ease-out, transform 240ms cubic-bezier(0.2, 0.9, 0.3, 1); }
-    \\.activity-head { padding: 12px 12px 6px 16px; }
-    \\.activity-title { font-weight: 700; font-size: 1.05em; }
-    \\.activity-head button { min-height: 24px; padding: 0 10px; font-size: 0.85em; }
-    \\.activity-idle { margin: 0 0 6px 12px; font-size: 0.9em; color: @renux_secondary; }
-    \\.activity-list { background: none; padding: 0 6px 8px 6px; }
-    \\.activity-heading { font-size: 0.8em; font-weight: 600; color: @renux_secondary; margin: 10px 0 2px 8px; }
-    \\.activity-row { border-radius: 9px; padding: 6px 8px; }
-    \\.activity-row:hover { background-color: alpha(@window_fg_color, 0.06); }
-    \\.activity-row.current { background-color: alpha(@window_fg_color, 0.09); box-shadow: 0 1px 3px alpha(black, 0.14); }
-    \\.activity-row.current:hover { background-color: alpha(@window_fg_color, 0.12); }
-    \\.activity-row:focus-visible { outline: 2px solid alpha(@accent_bg_color, 0.85); outline-offset: -2px; background-color: alpha(@window_fg_color, 0.06); }
+    \\.activity-head { padding: 14px 14px 4px 16px; }
+    \\.activity-title { font-weight: 700; }
+    \\.activity-pills { padding: 4px 12px 8px 12px; }
+    \\.activity-pill { min-height: 24px; padding: 0 11px; font-size: 0.85em; border-radius: 99px; background-color: alpha(@window_fg_color, 0.06); transition: background-color 140ms ease-out, color 140ms ease-out; }
+    \\.activity-pill:hover { background-color: alpha(@window_fg_color, 0.1); }
+    \\.activity-pill:checked { background-color: alpha(@accent_bg_color, 0.16); color: @accent_color; box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.35); }
+    \\.activity-list { background: none; padding: 0 8px 8px 8px; }
+    \\.activity-list > row { padding: 0; margin: 0; background: none; }
+    \\.activity-heading { padding: 10px 6px 4px 6px; }
+    \\.activity-list > row.activity-heading-row:first-child .activity-heading { padding-top: 2px; }
+    \\.activity-heading-title { font-weight: 700; font-size: 0.85em; }
+    \\.activity-count { color: @renux_secondary; font-size: 0.82em; }
+    \\.activity-list > row.activity-row { border-radius: 8px; min-height: 44px; padding: 0 8px; margin: 0 0 3px 0; transition: background-color 120ms ease-out; }
+    \\.activity-list > row.activity-row:hover { background-color: alpha(@window_fg_color, 0.04); }
+    \\.activity-list > row.activity-row.current { background-color: alpha(@window_fg_color, 0.09); box-shadow: 0 1px 3px alpha(black, 0.14); }
+    \\.activity-list > row.activity-row:focus-visible { outline: none; background-color: alpha(@window_fg_color, 0.07); box-shadow: inset 0 0 0 1px alpha(@accent_bg_color, 0.55); }
     \\.activity-when { font-size: 0.8em; color: @renux_secondary; margin-left: 8px; }
-    \\.activity-progress { margin: 4px 0 1px 0; }
-    \\.activity-hint { font-size: 0.78em; color: alpha(@window_fg_color, 0.45); padding: 7px 0 10px 0; }
-    \\.activity-name { font-weight: 500; }
-    \\.activity-detail { font-size: 0.85em; color: @renux_secondary; }
+    \\.activity-progress { margin: 4px 0 2px 0; }
+    \\.activity-hint { padding: 8px 0 11px 0; border-top: 1px solid @renux_stroke_subtle; margin: 0 12px; }
+    \\.activity-key { font-family: monospace; font-size: 0.74em; font-weight: 600; padding: 1px 6px; border-radius: 5px; background-color: alpha(@window_fg_color, 0.07); box-shadow: inset 0 -1px 0 alpha(@window_fg_color, 0.12); }
+    \\.activity-key-word { font-size: 0.78em; color: @renux_secondary; }
+    \\.activity-name { font-size: 0.95em; }
+    \\.activity-detail { font-size: 0.86em; color: @renux_secondary; }
     \\.activity-row.blocked .activity-detail { color: @warning_color; }
     \\.activity-row.failed .activity-detail { color: @error_color; }
-    \\.activity-unread { min-width: 8px; min-height: 8px; border-radius: 99px; background-color: @accent_bg_color; }
+    \\.activity-unread { min-width: 7px; min-height: 7px; margin-left: 4px; border-radius: 99px; background-color: @accent_bg_color; }
     \\.tab-strip { padding: 0 8px 0 0; min-height: 52px; }
     \\.tab-strip > * { margin-top: 11px; margin-bottom: 5px; }
     \\window.tabs-above .content .workspace { margin-top: 0; }
@@ -309,6 +348,15 @@ const RowPlan = struct {
     collapsed: bool = false,
     /// For an agent's row: the pane it runs in.
     block_id: []const u8 = "",
+    /// For a window's row, while spawned windows are grouped: how many windows up it is from
+    /// the top of its session, and how many windows were opened from it and from those.
+    depth: u8 = 0,
+    kids: u16 = 0,
+    /// The tree's lines beside a nested row: bit k is a line going on down in column k, for
+    /// a window further down still opened from that column's window.
+    lines: u32 = 0,
+    /// The last row opened from its parent: its line turns into it and stops.
+    last: bool = false,
 };
 
 /// What a sidebar row or a tab shows now, to update it in place.
@@ -374,6 +422,18 @@ pub const Host = struct {
 /// dialog asks `App.liveHost` for it again before acting.
 const HostRef = struct { host: *Host, serial: usize };
 
+/// A window picked in the sidebar: the host it is on, by its reference, and its ids.
+const Pick = struct {
+    host: HostRef,
+    session_id: []u8,
+    window_id: []u8,
+
+    fn deinit(p: Pick) void {
+        gpa.free(p.session_id);
+        gpa.free(p.window_id);
+    }
+};
+
 pub const App = struct {
     app: *adw.Application,
     window: *adw.ApplicationWindow = undefined,
@@ -430,6 +490,8 @@ pub const App = struct {
     side_root: *gtk.Widget = undefined,
     /// The sidebar itself, a card of its own while the window has no background.
     side_card: *gtk.Widget = undefined,
+    /// Holds the sidebar's card and draws it through the pane shader (`shaded.zig`).
+    side_shaded: *gtk.Widget = undefined,
     /// What the desktop was last asked to blur and nothing else, while the window has no
     /// background; `frost`.
     frost_now: std.ArrayList(wayland.Part) = .empty,
@@ -481,11 +543,19 @@ pub const App = struct {
     corner_for: u64 = 0,
     /// Sessions whose windows are folded away in the sidebar.
     collapsed: std.StringHashMapUnmanaged(void) = .empty,
+    /// Windows picked in the sidebar with Shift or Ctrl and a click, to close together.
+    picked: std.ArrayList(Pick) = .empty,
+    /// The bar at the sidebar's foot that says how many are picked and closes them.
+    /// Null until the sidebar's foot is built.
+    pick_bar: ?*gtk.Revealer = null,
+    pick_label: *gtk.Label = undefined,
+    pick_close: *gtk.Button = undefined,
+    pick_anchor: ?struct { host: HostRef, window_id: []u8 } = null,
     /// Hosts whose sessions are folded away in the sidebar, by their page.
     folded_hosts: std.StringHashMapUnmanaged(void) = .empty,
     /// The session or host whose rows are sliding shut, to be folded for real once they have.
     folding: ?[]u8 = null,
-    folding_host: bool = false,
+    folding_kind: Fold = .session,
     fold_timer: c_uint = 0,
     /// The window the person is looking at, which may differ from the session's active one.
     session_id: ?[]u8 = null,
@@ -542,6 +612,7 @@ pub const App = struct {
         // GTK may have reset it while starting up.
         if (builtin.os.tag == .macos and std.c.getenv("RENUX_NOFOCUS") != null) @import("../platform/macos.zig").neverActivate();
         settings.load();
+        Server.updateSpawnTracking();
         // Asked before Renux forces a scheme of its own, while libadwaita still reports the
         // desktop's preference: dark only when the desktop prefers dark.
         if (builtin.os.tag != .macos) linux_dark = adw.StyleManager.getDefault().getDark() != 0;
@@ -582,6 +653,11 @@ pub const App = struct {
         a.sidebar.as(gtk.Widget).addCssClass("navigation-sidebar");
         @import("../ui/hovercard.zig").go = .{ .ctx = a, .f = &hoverGo };
         _ = gtk.ListBox.signals.row_activated.connect(a.sidebar, *App, &rowActivated, a, .{});
+        // Shift or Ctrl and a click picks a window's row instead of showing it.
+        const pick_click = gtk.GestureClick.new();
+        pick_click.as(gtk.EventController).setPropagationPhase(.capture);
+        _ = gtk.GestureClick.signals.pressed.connect(pick_click, *App, &sidebarPressed, a, .{});
+        a.sidebar.as(gtk.Widget).addController(pick_click.as(gtk.EventController));
         const scroller = gtk.ScrolledWindow.new();
         scroller.setPolicy(.never, .external);
         scroller.setChild(a.sidebar.as(gtk.Widget));
@@ -657,6 +733,7 @@ pub const App = struct {
         a.filter_button.as(gtk.Widget).setTooltipText("Show one host or all of them");
         a.filter_menu = gio.Menu.new();
         a.filter_button.setMenuModel(a.filter_menu.as(gio.MenuModel));
+        if (a.filter_button.getPopover()) |pop| @import("../ui/popmotion.zig").attach(pop);
         footer.append(a.filter_button.as(gtk.Widget));
         // A button that stays lit while the board is open: pressed again, or with another
         // pane picked in the sidebar, it goes out and the panes are back.
@@ -682,6 +759,7 @@ pub const App = struct {
         const side = adw.ToolbarView.new();
         side.as(gtk.Widget).addCssClass("renux-sidebar");
         side.addTopBar(side_header.as(gtk.Widget));
+        side.addBottomBar(a.buildPickBar());
         side.addBottomBar(footer.as(gtk.Widget));
         side.setContent(side_stack.as(gtk.Widget));
 
@@ -745,7 +823,9 @@ pub const App = struct {
         // what is in it, and comes out from under the panes (`sidebar_slide.zig`).
         side.as(gtk.Widget).setOverflow(.hidden);
         a.side_card = side.as(gtk.Widget);
-        a.side_slide = sidebar_slide.new(side.as(gtk.Widget));
+        // Drawn through the pane shader, as the panes and the board are.
+        a.side_shaded = @import("../ui/shaded.zig").Shaded.wrap(side.as(gtk.Widget), .sidebar);
+        a.side_slide = sidebar_slide.new(a.side_shaded);
         sidebar_slide.within = split.as(gtk.Widget);
         side_overlay.setChild(a.side_slide);
         side_overlay.as(gtk.Widget).setOverflow(.hidden);
@@ -2034,6 +2114,12 @@ pub const App = struct {
                 }) catch return;
                 if (above or collapsed) continue;
                 const v = s.sessionView(session.id) orelse continue;
+                if (settings.current.group_spawned_windows) {
+                    const first = plan.items.len;
+                    planWindows(plan, h, session, v, null, 0) catch return;
+                    treeLines(plan.items[first..]);
+                    continue;
+                }
                 for (v.windows) |*w| plan.append(gpa, .{
                     .kind = .window,
                     .host = h,
@@ -2044,6 +2130,118 @@ pub const App = struct {
                 }) catch return;
             }
         }
+    }
+
+    /// A session's windows opened from `parent`, or with null those at the top, each followed
+    /// by the windows opened from it unless they are folded away under it.
+    fn planWindows(plan: *std.ArrayList(RowPlan), h: *Host, session: *const server_mod.Session, v: *const view.SessionView, parent: ?[]const u8, depth: u8) !void {
+        for (v.windows) |*w| {
+            const up = shownParent(v, w.id);
+            if (parent) |p| {
+                if (up == null or !std.mem.eql(u8, up.?, p)) continue;
+            } else if (up != null) continue;
+            const kids = descendants(v, w.id);
+            const folded = kids > 0 and lineage.isFolded(w.id);
+            var buf: [32]u8 = undefined;
+            const shape = std.fmt.bufPrint(&buf, "{d} {d} {d}", .{ depth, kids, @intFromBool(folded) }) catch "";
+            try plan.append(gpa, .{
+                .kind = .window,
+                .host = h,
+                .session = session,
+                .view = v,
+                .window = w,
+                .depth = depth,
+                .kids = kids,
+                .collapsed = folded,
+                .key = hashParts(&.{ "window", h.page, session.id, w.id, shape }),
+            });
+            if (!folded) try planWindows(plan, h, session, v, w.id, depth +| 1);
+        }
+    }
+
+    const shownParent = lineage.shownParent;
+
+    /// A session's windows in the sidebar's order while grouped: each followed by those
+    /// opened from it, unless they are folded away under it.
+    fn treeOrder(out: *std.ArrayList(*const view.Window), v: *const view.SessionView, parent: ?[]const u8) !void {
+        for (v.windows) |*w| {
+            const up = shownParent(v, w.id);
+            if (parent) |p| {
+                if (up == null or !std.mem.eql(u8, up.?, p)) continue;
+            } else if (up != null) continue;
+            try out.append(gpa, w);
+            if (!lineage.isFolded(w.id)) try treeOrder(out, v, w.id);
+        }
+    }
+
+    /// How far in an agent in window `id` sits: one step for each window it was opened from,
+    /// directly or further up, that has agents of its own to sit under.
+    fn agentDepth(s: *Server, v: *const view.SessionView, id: []const u8) u8 {
+        var depth: u8 = 0;
+        var at = shownParent(v, id);
+        var steps: usize = 0;
+        while (at) |up| : (steps += 1) {
+            if (steps > 32) break;
+            if (v.window(up)) |w| if (hasAgent(s, w)) {
+                depth +|= 1;
+            };
+            at = shownParent(v, up);
+        }
+        return depth;
+    }
+
+    fn hasAgent(s: *Server, w: *const view.Window) bool {
+        for (w.layers) |l| for (l.blocks) |blk| {
+            if (!blk.isTerminal()) continue;
+            const info = s.blockInfo(blk.id) orelse continue;
+            if (info.has_status or programs.isAgent(info.program)) return true;
+        };
+        return false;
+    }
+
+    /// How many of a session's windows were opened from window `id`, or from those.
+    fn descendants(v: *const view.SessionView, id: []const u8) u16 {
+        var n: u16 = 0;
+        for (v.windows) |w| {
+            if (lineage.descendsFrom(v, w.id, id)) n +|= 1;
+        }
+        return n;
+    }
+
+    /// Works out the tree's lines for one session's nested rows from their depths alone. A
+    /// row at depth d turns off column d - 1, and is the last of its parent's when no row of
+    /// depth d follows before a shallower one. Column k left of that carries a line on through
+    /// the row while its ancestor at depth k + 1 has a sibling still to come. The lines are
+    /// part of each row's key, so rows whose lines change are built again.
+    fn treeLines(rows: []RowPlan) void {
+        for (rows, 0..) |*r, i| {
+            if (r.depth == 0) continue;
+            const branch = treeBranch(rows[i + 1 ..], r.depth);
+            r.last = branch.last;
+            r.lines = branch.lines;
+            r.key = hashParts(&.{ std.mem.asBytes(&r.key), std.mem.asBytes(&r.lines), if (r.last) "last" else "more" });
+        }
+    }
+
+    /// The agent board and sidebar draw the same connectors from a list in tree order.
+    pub const TreeBranch = struct { depth: u8, last: bool, lines: u32 };
+
+    pub fn treeBranch(later: anytype, depth: u8) TreeBranch {
+        var lines: u32 = 0;
+        var k: u8 = 0;
+        while (k + 1 < depth and k < 32) : (k += 1) {
+            if (followsAt(later, k + 1)) lines |= @as(u32, 1) << @intCast(k);
+        }
+        return .{ .depth = depth, .last = !followsAt(later, depth), .lines = lines };
+    }
+
+    /// Whether a row of depth `depth` comes in `rows` before any shallower one.
+    fn followsAt(rows: anytype, depth: u8) bool {
+        for (rows) |later| {
+            if (later.depth == depth) return true;
+            if (later.depth < depth) return false;
+        }
+        return false;
     }
 
     /// The sidebar with the eye on: only agents, each on a row of its own with its status,
@@ -2061,7 +2259,14 @@ pub const App = struct {
             for (s.sessions.items) |*session| {
                 const v = s.sessionView(session.id) orelse continue;
                 var headed = false;
-                for (v.windows) |*w| for (w.layers) |l| for (l.blocks) |blk| {
+                // Grouped, an agent in a window opened from another sits under that window's
+                // agents, as the windows do; agents folded away with their window are left out.
+                const grouped = settings.current.group_spawned_windows;
+                var order: std.ArrayList(*const view.Window) = .empty;
+                defer order.deinit(gpa);
+                if (grouped) treeOrder(&order, v, null) catch return else for (v.windows) |*w| order.append(gpa, w) catch return;
+                const first = plan.items.len;
+                for (order.items) |w| for (w.layers) |l| for (l.blocks) |blk| {
                     if (!blk.isTerminal()) continue;
                     const info = s.blockInfo(blk.id) orelse continue;
                     if (!info.has_status and !programs.isAgent(info.program)) continue;
@@ -2069,8 +2274,11 @@ pub const App = struct {
                         headed = true;
                         plan.append(gpa, .{ .kind = .session, .host = h, .session = session, .key = hashParts(&.{ "session", h.page, session.id, "agents" }) }) catch return;
                     }
-                    plan.append(gpa, .{ .kind = .agent, .host = h, .session = session, .view = v, .window = w, .block_id = blk.id, .key = hashParts(&.{ "agent", h.page, session.id, blk.id }) }) catch return;
+                    const depth: u8 = if (grouped) agentDepth(s, v, w.id) else 0;
+                    var dbuf: [4]u8 = undefined;
+                    plan.append(gpa, .{ .kind = .agent, .host = h, .session = session, .view = v, .window = w, .block_id = blk.id, .depth = depth, .key = hashParts(&.{ "agent", h.page, session.id, blk.id, std.fmt.bufPrint(&dbuf, "{d}", .{depth}) catch "" }) }) catch return;
                 };
+                if (grouped) treeLines(plan.items[first..]);
             }
         }
     }
@@ -2166,12 +2374,15 @@ pub const App = struct {
             a.slideIn(plan.items, &before);
         }
         a.selectSidebarRow();
+        a.paintPicks();
     }
 
     fn identOf(want: RowPlan) u64 {
         return switch (want.kind) {
             .session => hashParts(&.{ "session", want.host.page, want.session.?.id }),
             .host => hashParts(&.{ "host", want.host.page }),
+            // Folded or not, nested or not, it is the same window.
+            .window => hashParts(&.{ "window", want.host.page, want.session.?.id, want.window.?.id }),
             else => want.key,
         };
     }
@@ -2247,7 +2458,7 @@ pub const App = struct {
     }
 
     var fold_css: ?*gtk.CssProvider = null;
-    const fold_ms: f64 = 260;
+    pub const fold_ms: f64 = 260;
 
     /// The motion of a fold `height` tall: the rows under it travel that far, and each of its
     /// `rows` rows fades as the block of them passes it, so it reads as one edge wiping over
@@ -2322,6 +2533,40 @@ pub const App = struct {
                 if (row.*) |*r| r.tile = mark.tile;
             },
         }
+    }
+
+    /// A nested row's content behind the tree's lines: a column for each step in, with a line
+    /// going on down where a window further down was opened from that column's window, and in
+    /// the last column the turn into this row. Not nested, the content alone.
+    pub fn withTree(want: anytype, content: *gtk.Box) *gtk.Widget {
+        if (want.depth == 0) return content.as(gtk.Widget);
+        const outer = gtk.Box.new(.horizontal, 0);
+        var k: u8 = 0;
+        while (k < want.depth) : (k += 1) {
+            const col = gtk.Box.new(.horizontal, 0);
+            col.as(gtk.Widget).addCssClass("tree-col");
+            const own = k + 1 == want.depth;
+            const through = k < 32 and want.lines & (@as(u32, 1) << @intCast(k)) != 0;
+            if (own or through) {
+                const v = gtk.Box.new(.vertical, 0);
+                v.as(gtk.Widget).addCssClass("tree-v");
+                // The last of its parent's stops at its middle, where it turns in.
+                if (own and want.last) {
+                    v.as(gtk.Widget).setValign(.start);
+                    v.as(gtk.Widget).setSizeRequest(1, 15);
+                }
+                col.append(v.as(gtk.Widget));
+            }
+            if (own) {
+                const hline = gtk.Box.new(.horizontal, 0);
+                hline.as(gtk.Widget).addCssClass("tree-h");
+                hline.as(gtk.Widget).setValign(.center);
+                col.append(hline.as(gtk.Widget));
+            }
+            outer.append(col.as(gtk.Widget));
+        }
+        outer.append(content.as(gtk.Widget));
+        return outer.as(gtk.Widget);
     }
 
     /// Adds one row to the end of the sidebar, with its entry in `rows` and `row_marks`.
@@ -2438,7 +2683,8 @@ pub const App = struct {
                 line.append(text.as(gtk.Widget));
                 const row = gtk.ListBoxRow.new();
                 row.as(gtk.Widget).addCssClass("agent-row");
-                row.setChild(line.as(gtk.Widget));
+                line.as(gtk.Widget).setHexpand(1);
+                row.setChild(withTree(want, line));
                 a.sidebar.append(row.as(gtk.Widget));
                 var mark: RowMark = .{ .key = want.key, .label = title, .line = line, .sub = sub, .when = when };
                 fillAgent(&mark, h, want.block_id);
@@ -2456,16 +2702,37 @@ pub const App = struct {
                 item.as(gtk.Widget).addCssClass("row-title");
                 item.as(gtk.Widget).setHexpand(1);
                 const line = gtk.Box.new(.horizontal, 8);
+                line.as(gtk.Widget).setHexpand(1);
                 const tile = rowTile(h.server, w);
                 line.append(tile);
                 line.append(item.as(gtk.Widget));
+                if (want.kids > 0) {
+                    // Folded, it says how many windows are tucked under it.
+                    if (want.collapsed) {
+                        var nbuf: [8]u8 = undefined;
+                        const text: [:0]const u8 = std.fmt.bufPrintSentinel(&nbuf, "{d}", .{want.kids}, 0) catch "";
+                        const count = gtk.Label.new(text.ptr);
+                        count.as(gtk.Widget).addCssClass("spawn-count");
+                        count.as(gtk.Widget).setValign(.center);
+                        line.append(count.as(gtk.Widget));
+                    }
+                    const fold = icons.button(if (want.collapsed) .right else .down, if (want.collapsed) "Show the windows opened from here" else "Hide the windows opened from here", "app.toggle-window");
+                    var tbuf: [256]u8 = undefined;
+                    if (std.fmt.bufPrintSentinel(&tbuf, "{s} {s}", .{ session.id, w.id }, 0)) |fold_target| {
+                        fold.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(fold_target.ptr));
+                    } else |_| {}
+                    fold.as(gtk.Widget).addCssClass("window-fold");
+                    fold.as(gtk.Widget).setValign(.center);
+                    if (want.collapsed) fold.as(gtk.Widget).addCssClass("folded");
+                    line.append(fold.as(gtk.Widget));
+                }
                 const more = menuButton(windowMenu(session.id, w.id), "Window");
                 more.as(gtk.Widget).addCssClass("row-more");
                 // Its hover highlight keeps clear of the row's own edge, above, below and beside.
                 more.as(gtk.Widget).setValign(.center);
                 line.append(more.as(gtk.Widget));
                 const row = gtk.ListBoxRow.new();
-                row.setChild(line.as(gtk.Widget));
+                row.setChild(withTree(want, line));
                 @import("../ui/hovercard.zig").attach(row.as(gtk.Widget), item, more, h.server, session.id, w.id);
                 // Dragged, a window goes to another place among its session's.
                 row.as(gtk.Widget).addCssClass("window-row");
@@ -2954,8 +3221,14 @@ pub const App = struct {
         defer groups.deinit(gpa);
         a.clearDragIds();
         var dragged: usize = 0;
+        // A window opened from another moves with it, not on its own.
+        if (plan[at].depth > 0) return false;
         for (plan, 0..) |want, i| {
             if (want.kind != .window or want.host != h or want.session != session) continue;
+            if (want.depth > 0) {
+                if (groups.items.len > 0) groups.items[groups.items.len - 1].count += 1;
+                continue;
+            }
             if (i == at) dragged = groups.items.len;
             groups.append(gpa, .{ .first = i, .count = 1 }) catch return false;
             a.drag_ids.append(gpa, gpa.dupe(u8, want.window.?.id) catch return false) catch return false;
@@ -3201,6 +3474,209 @@ pub const App = struct {
         }
     }
 
+    // Picking several windows in the sidebar, to close them together.
+
+    /// The bar at the sidebar's foot, shown while windows are picked: how many, a button that
+    /// lets them go, and one that closes them.
+    fn buildPickBar(a: *App) *gtk.Widget {
+        const bar = gtk.Box.new(.horizontal, 6);
+        bar.as(gtk.Widget).addCssClass("pick-bar");
+        a.pick_label = gtk.Label.new("");
+        a.pick_label.setXalign(0);
+        a.pick_label.setEllipsize(.end);
+        a.pick_label.as(gtk.Widget).setHexpand(1);
+        a.pick_label.as(gtk.Widget).addCssClass("pick-count");
+        bar.append(a.pick_label.as(gtk.Widget));
+        const clear = gtk.Button.newWithLabel("Clear");
+        clear.as(gtk.Widget).addCssClass("flat");
+        clear.as(gtk.Widget).setTooltipText("Let the picked windows go");
+        _ = gtk.Button.signals.clicked.connect(clear, *App, &pickClearClicked, a, .{});
+        bar.append(clear.as(gtk.Widget));
+        a.pick_close = gtk.Button.newWithLabel("Close");
+        a.pick_close.as(gtk.Widget).addCssClass("destructive-action");
+        _ = gtk.Button.signals.clicked.connect(a.pick_close, *App, &pickCloseClicked, a, .{});
+        bar.append(a.pick_close.as(gtk.Widget));
+        const reveal = gtk.Revealer.new();
+        reveal.setTransitionType(.slide_up);
+        reveal.setTransitionDuration(180);
+        reveal.setChild(bar.as(gtk.Widget));
+        reveal.setRevealChild(0);
+        a.pick_bar = reveal;
+        return reveal.as(gtk.Widget);
+    }
+
+    fn pickClearClicked(_: *gtk.Button, a: *App) callconv(.c) void {
+        a.clearPicks();
+    }
+
+    fn pickCloseClicked(_: *gtk.Button, a: *App) callconv(.c) void {
+        a.closePicked();
+    }
+
+    /// Shift or Ctrl and a click on a window's row picks it, or lets it go, and shows nothing.
+    fn sidebarPressed(g: *gtk.GestureClick, _: c_int, _: f64, y: f64, a: *App) callconv(.c) void {
+        const bits: u32 = @bitCast(g.as(gtk.EventController).getCurrentEventState());
+        const mods = keys.modsFromGdk(bits);
+        if (mods & (keys.shift | keys.ctrl) == 0) return;
+        const row = a.sidebar.getRowAtY(@intFromFloat(y)) orelse return;
+        const index = row.getIndex();
+        if (index < 0 or index >= a.rows.items.len) return;
+        const r = a.rows.items[@intCast(index)] orelse return;
+        // Only windows: a session's heading or an agent's pane is not picked.
+        if (r.window_id.len == 0 or r.block_id.len > 0) return;
+        _ = g.as(gtk.Gesture).setState(.claimed);
+        // Shift picks every window from the last one clicked to this one; Ctrl just this one.
+        if (mods & keys.shift != 0) return a.pickRange(@intCast(index));
+        a.setAnchor(r.host, r.window_id);
+        a.togglePick(r.host, r.session_id, r.window_id);
+    }
+
+    /// Where a Shift and a click picks from: the window last clicked, by its host and id.
+    fn setAnchor(a: *App, h: *Host, window_id: []const u8) void {
+        const id = gpa.dupe(u8, window_id) catch return;
+        if (a.pick_anchor) |old| gpa.free(old.window_id);
+        a.pick_anchor = .{ .host = refHost(h), .window_id = id };
+    }
+
+    fn dropAnchor(a: *App) void {
+        if (a.pick_anchor) |old| gpa.free(old.window_id);
+        a.pick_anchor = null;
+    }
+
+    /// The window rows from the anchor to row `to`, both ends in, become the picked ones. With
+    /// no anchor, the row of the window on screen is where it starts, and becomes the anchor.
+    fn pickRange(a: *App, to: usize) void {
+        const from: usize = blk: {
+            if (a.pick_anchor) |anchor| {
+                for (a.rows.items, 0..) |r, i| if (r) |row| {
+                    if (row.block_id.len == 0 and row.host == anchor.host.host and std.mem.eql(u8, row.window_id, anchor.window_id)) break :blk i;
+                };
+            }
+            if (a.shownRow()) |shown| {
+                const i = shown.getIndex();
+                if (i >= 0 and i < a.rows.items.len) if (a.rows.items[@intCast(i)]) |row| if (row.window_id.len > 0 and row.block_id.len == 0) {
+                    a.setAnchor(row.host, row.window_id);
+                    break :blk @intCast(i);
+                };
+            }
+            // Nowhere to start from: this row alone, and it is the anchor.
+            const row = a.rows.items[to] orelse return;
+            a.setAnchor(row.host, row.window_id);
+            break :blk to;
+        };
+        for (a.picked.items) |p| p.deinit();
+        a.picked.clearRetainingCapacity();
+        for (@min(from, to)..@max(from, to) + 1) |i| {
+            const row = a.rows.items[i] orelse continue;
+            if (row.window_id.len == 0 or row.block_id.len > 0) continue;
+            const sid = gpa.dupe(u8, row.session_id) catch continue;
+            const wid = gpa.dupe(u8, row.window_id) catch {
+                gpa.free(sid);
+                continue;
+            };
+            a.picked.append(gpa, .{ .host = refHost(row.host), .session_id = sid, .window_id = wid }) catch {
+                gpa.free(sid);
+                gpa.free(wid);
+            };
+        }
+        a.paintPicks();
+    }
+
+    fn pickIndex(a: *App, h: *Host, window_id: []const u8) ?usize {
+        for (a.picked.items, 0..) |p, i| {
+            if (p.host.host == h and std.mem.eql(u8, p.window_id, window_id)) return i;
+        }
+        return null;
+    }
+
+    fn togglePick(a: *App, h: *Host, session_id: []const u8, window_id: []const u8) void {
+        if (a.pickIndex(h, window_id)) |i| {
+            a.picked.orderedRemove(i).deinit();
+        } else {
+            const sid = gpa.dupe(u8, session_id) catch return;
+            const wid = gpa.dupe(u8, window_id) catch return gpa.free(sid);
+            a.picked.append(gpa, .{ .host = refHost(h), .session_id = sid, .window_id = wid }) catch {
+                gpa.free(sid);
+                gpa.free(wid);
+                return;
+            };
+        }
+        a.paintPicks();
+    }
+
+    fn clearPicks(a: *App) void {
+        a.dropAnchor();
+        if (a.picked.items.len == 0) return;
+        for (a.picked.items) |p| p.deinit();
+        a.picked.clearRetainingCapacity();
+        a.paintPicks();
+    }
+
+    /// Lights the picked rows, lets go of windows that are gone, and shows the bar while any
+    /// are picked.
+    fn paintPicks(a: *App) void {
+        var i: usize = 0;
+        while (i < a.picked.items.len) {
+            const p = a.picked.items[i];
+            const alive = if (a.liveHost(p.host)) |h| if (h.server.sessionView(p.session_id)) |v| v.window(p.window_id) != null else false else false;
+            if (alive) i += 1 else a.picked.orderedRemove(i).deinit();
+        }
+        for (a.rows.items, 0..) |r, k| {
+            const widget = (a.sidebar.getRowAtIndex(@intCast(k)) orelse continue).as(gtk.Widget);
+            const on = if (r) |row| row.window_id.len > 0 and row.block_id.len == 0 and a.pickIndex(row.host, row.window_id) != null else false;
+            if (on) widget.addCssClass("picked") else widget.removeCssClass("picked");
+        }
+        const bar = a.pick_bar orelse return;
+        var targets: std.ArrayList(Pick) = .empty;
+        defer targets.deinit(gpa);
+        a.pickTargets(&targets);
+        const n = targets.items.len;
+        if (n > 0) {
+            var buf: [64]u8 = undefined;
+            // Windows folded away under a picked window close with it, and are counted.
+            const tucked = n - a.picked.items.len;
+            const text = if (tucked > 0)
+                std.fmt.bufPrintSentinel(&buf, "{d} picked, {d} folded under them", .{ a.picked.items.len, tucked }, 0) catch ""
+            else
+                std.fmt.bufPrintSentinel(&buf, "{d} picked", .{n}, 0) catch "";
+            a.pick_label.setText(text.ptr);
+            var cbuf: [32]u8 = undefined;
+            const close = std.fmt.bufPrintSentinel(&cbuf, "Close {d}", .{n}, 0) catch "Close";
+            a.pick_close.setLabel(close.ptr);
+        }
+        bar.setRevealChild(@intFromBool(n > 0));
+    }
+
+    /// The windows closing the picked ones closes: each picked window, and while spawned
+    /// windows are grouped, those folded away under a picked one, which can't be seen to be
+    /// left behind. Each once. Borrowed: the ids are the picks' and the views'.
+    fn pickTargets(a: *App, out: *std.ArrayList(Pick)) void {
+        for (a.picked.items) |p| {
+            const h = a.liveHost(p.host) orelse continue;
+            addTarget(out, p);
+            if (!settings.current.group_spawned_windows or !lineage.isFolded(p.window_id)) continue;
+            const v = h.server.sessionView(p.session_id) orelse continue;
+            for (v.windows) |w| if (lineage.descendsFrom(v, w.id, p.window_id)) {
+                addTarget(out, .{ .host = p.host, .session_id = p.session_id, .window_id = @constCast(w.id) });
+            };
+        }
+    }
+
+    fn addTarget(out: *std.ArrayList(Pick), t: Pick) void {
+        for (out.items) |o| if (o.host.host == t.host.host and std.mem.eql(u8, o.window_id, t.window_id)) return;
+        out.append(gpa, t) catch {};
+    }
+
+    /// Closes every picked window at once, with what is folded under them. No question asked:
+    /// picking them was the asking.
+    fn closePicked(a: *App) void {
+        var targets: std.ArrayList(Pick) = .empty;
+        defer targets.deinit(gpa);
+        a.pickTargets(&targets);
+        for (targets.items) |t| if (a.liveHost(t.host)) |h| h.server.closeWindow(t.session_id, t.window_id);
+        a.clearPicks();
+    }
+
     fn rowActivated(_: *gtk.ListBox, row: *gtk.ListBoxRow, a: *App) callconv(.c) void {
         if (a.rebuilding) return;
         // Picking a pane in the sidebar leaves the board for it.
@@ -3208,6 +3684,8 @@ pub const App = struct {
         const index: usize = @intCast(row.getIndex());
         if (index >= a.rows.items.len) return;
         const r = a.rows.items[index] orelse return;
+        // A plain click goes somewhere: the windows picked before are let go.
+        a.clearPicks();
         a.selectHost(r.host);
         a.auto_picked = false;
         // An agent's row goes to its very pane.
@@ -4172,7 +4650,7 @@ pub const App = struct {
             _ = gio.SimpleAction.signals.activate.connect(action, *App, &Thunk.run, a, .{});
             a.app.as(gio.ActionMap).addAction(action.as(gio.Action));
         }
-        inline for (.{ .{ "close-window", closeWindowAction }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
+        inline for (.{ .{ "close-window", closeWindowAction }, .{ "toggle-window", toggleWindow }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
             const action = gio.SimpleAction.new(e[0], glib.VariantType.new("s"));
             const Thunk = struct {
                 fn run(_: *gio.SimpleAction, param: ?*glib.Variant, app: *App) callconv(.c) void {
@@ -4647,7 +5125,9 @@ pub const App = struct {
         const see_through = prefs.window_opacity < 1 or prefs.terminal_opacity < 1;
         // Under a pane shader each card draws its border in its own picture, so the shader bends
         // it with the rest; the card's own border and shadow make way.
-        @import("../ui/workspace.zig").setShaded(@import("../terminal/shader.zig").pane.active());
+        @import("../ui/workspace.zig").setShaded(@import("../terminal/shader.zig").shades(.panes));
+        a.board.shaderChanged();
+        a.side_shaded.queueDraw();
         // A Mac window has round corners. On Linux the desktop decides, as Hyprland does with
         // its own rounding, so the window itself stays square.
         const radius: f64 = if (builtin.os.tag == .macos) window_radius else 0;
@@ -4727,7 +5207,16 @@ pub const App = struct {
             \\.layer-card.to-tray, .layer-card.to-tray.focused { border-color: transparent; transition: none; }
             \\.pane-card.shaded, .pane-card.shaded.focused, .pane-card.shaded.floating.focused { border: none; box-shadow: none; transition: none; }
         ;
-        const css_text = std.fmt.allocPrintSentinel(gpa, "{s}{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ no_divider, corners, look_text, bare_text, highlight, sidebar_text, to_tray }, 0) catch return;
+        // See-through pop-ups, about as see-through as the window but never so much that what is
+        // on them is lost; what they show inside, a file's lines, a little less.
+        var gbuf: [384]u8 = undefined;
+        const glass = std.math.clamp(prefs.window_opacity, 0.55, 0.85);
+        const glass_text = if (!prefs.popup_glass) "" else std.fmt.bufPrint(&gbuf,
+            \\popover.pop > contents, popover.menu > contents {{ background-color: alpha(@popover_bg_color, {d:.2}); }}
+            \\.peek-body {{ background-color: alpha(@view_bg_color, {d:.2}); }}
+            \\.activity-panel {{ background-color: alpha(@popover_bg_color, {d:.2}); }}
+        , .{ glass, @min(1, glass + 0.15), glass }) catch "";
+        const css_text = std.fmt.allocPrintSentinel(gpa, "{s}{s}\n{s}\n{s}\n{s}\n{s}\n{s}\n{s}", .{ no_divider, corners, look_text, bare_text, highlight, sidebar_text, to_tray, glass_text }, 0) catch return;
         defer gpa.free(css_text);
         provider.loadFromString(css_text.ptr);
         if (builtin.os.tag == .macos) if (a.window.as(gtk.Native).getSurface()) |surface| {
@@ -4802,6 +5291,13 @@ pub const App = struct {
     }
 
     /// Draws every pane again, for options that change how rows look but not their size.
+    /// What the pane shader is drawn on changed in Settings: everything is drawn again with it
+    /// or without it.
+    pub fn shaderTargetsChanged(a: *App) void {
+        a.applyLook();
+        a.redrawAll();
+    }
+
     pub fn redrawAllPub(a: *App) void {
         a.redrawAll();
     }
@@ -4828,12 +5324,46 @@ pub const App = struct {
     }
 
     fn toggleSession(a: *App, session_id: []const u8) void {
-        a.toggleFold(false, session_id);
+        a.toggleFold(.session, session_id);
     }
 
     /// Folds a host's sessions away under its heading, or brings them back.
     fn toggleHost(a: *App, page: []const u8) void {
-        a.toggleFold(true, page);
+        a.toggleFold(.host, page);
+    }
+
+    /// Folds the windows opened from a window away under its row, or brings them back.
+    fn toggleWindow(a: *App, session_id: []const u8, window_id: []const u8) void {
+        var buf: [256]u8 = undefined;
+        a.toggleFold(.window, std.fmt.bufPrint(&buf, "{s} {s}", .{ session_id, window_id }) catch return);
+    }
+
+    /// What folds: a host's sessions, a session's windows, or the windows opened from a
+    /// window. For a window, the id is its session's and its own, with a space between.
+    const Fold = enum { host, session, window };
+
+    fn isFoldedAway(a: *App, kind: Fold, id: []const u8) bool {
+        return switch (kind) {
+            .host => a.folded_hosts.contains(id),
+            .session => a.collapsed.contains(id),
+            .window => lineage.isFolded(windowPart(id)),
+        };
+    }
+
+    fn setFoldedAway(a: *App, kind: Fold, id: []const u8, fold: bool) void {
+        switch (kind) {
+            .host => a.setHostFolded(id, fold),
+            .session => a.setCollapsed(id, fold),
+            .window => {
+                const space = std.mem.lastIndexOfScalar(u8, id, ' ') orelse return;
+                lineage.setFolded(id[space + 1 ..], id[0..space], fold);
+            },
+        }
+    }
+
+    fn windowPart(id: []const u8) []const u8 {
+        const space = std.mem.lastIndexOfScalar(u8, id, ' ') orelse return id;
+        return id[space + 1 ..];
     }
 
     fn setHostFolded(a: *App, page: []const u8, fold: bool) void {
@@ -4844,23 +5374,26 @@ pub const App = struct {
         } else if (a.folded_hosts.fetchRemove(page)) |e| gpa.free(e.key);
     }
 
-    /// Folds or unfolds a session's windows, or with `host`, a host's sessions: `id` is then
-    /// the host's page.
-    fn toggleFold(a: *App, host: bool, id: []const u8) void {
+    /// Folds or unfolds a session's windows, a host's sessions, whose `id` is the host's page,
+    /// or the windows opened from a window.
+    fn toggleFold(a: *App, kind: Fold, id: []const u8) void {
         // A fold still sliding shut is finished first, so two in a row both happen.
         if (a.fold_timer != 0) {
             _ = glib.Source.remove(a.fold_timer);
             _ = foldSettled(a);
         }
-        const folded = if (host) a.folded_hosts.contains(id) else a.collapsed.contains(id);
-        if (folded) {
+        if (a.isFoldedAway(kind, id)) {
             // Its rows slide open as the sidebar builds them.
-            if (host) a.setHostFolded(id, false) else a.setCollapsed(id, false);
+            a.setFoldedAway(kind, id, false);
             return a.rebuildSidebar();
         }
         // Its rows fade where they are as everything under them slides up over them, and only
         // then is the sidebar built without them: it comes out looking just as it was left.
-        const fold = if (host) a.hostRows(id) else a.sessionRows(id);
+        const fold = switch (kind) {
+            .host => a.hostRows(id),
+            .session => a.sessionRows(id),
+            .window => a.childRows(windowPart(id)),
+        };
         const count = fold[1] - fold[0];
         const ready = count > 0 and count <= max_fold and animated() and !a.sidebar_stale;
         // The room the rows take, each with the space above it, is what the sidebar loses. Not
@@ -4868,7 +5401,7 @@ pub const App = struct {
         const height: f64 = if (ready) @floatFromInt(a.rowsHeight(fold[0], fold[1])) else 0;
         const owned = if (height > 0) gpa.dupe(u8, id) catch null else null;
         if (owned == null) {
-            if (host) a.setHostFolded(id, true) else a.setCollapsed(id, true);
+            a.setFoldedAway(kind, id, true);
             return a.rebuildSidebar();
         }
         setFoldMotion(height, count, true);
@@ -4885,7 +5418,7 @@ pub const App = struct {
             } else w.addCssClass("closing");
         }
         a.folding = owned;
-        a.folding_host = host;
+        a.folding_kind = kind;
         a.fold_timer = glib.timeoutAdd(@intFromFloat(fold_ms), &foldSettled, a);
     }
 
@@ -4900,6 +5433,23 @@ pub const App = struct {
             end = i + 1;
         }
         return .{ first orelse 0, end };
+    }
+
+    /// Where the rows of the windows opened from window `window_id` are in the sidebar: the
+    /// first, and one past the last. None while the sidebar is out of step with what it should
+    /// show.
+    fn childRows(a: *App, window_id: []const u8) [2]usize {
+        var plan: std.ArrayList(RowPlan) = .empty;
+        defer plan.deinit(gpa);
+        a.planSidebar(&plan);
+        if (plan.items.len != a.row_marks.items.len) return .{ 0, 0 };
+        for (plan.items, a.row_marks.items) |want, have| if (want.key != have.key) return .{ 0, 0 };
+        const head = for (plan.items, 0..) |want, i| {
+            if (want.kind == .window and std.mem.eql(u8, want.window.?.id, window_id)) break i;
+        } else return .{ 0, 0 };
+        var end = head + 1;
+        while (end < plan.items.len and plan.items[end].kind == .window and plan.items[end].depth > plan.items[head].depth) end += 1;
+        return .{ head + 1, end };
     }
 
     /// Where the rows under a host's heading are in the sidebar: the first, and one past the
@@ -4924,7 +5474,7 @@ pub const App = struct {
         const id = a.folding orelse return 0;
         a.folding = null;
         defer gpa.free(id);
-        if (a.folding_host) a.setHostFolded(id, true) else a.setCollapsed(id, true);
+        a.setFoldedAway(a.folding_kind, id, true);
         a.rebuildSidebar();
         return 0;
     }
@@ -4946,6 +5496,17 @@ pub const App = struct {
         a.overview.toggle();
     }
 
+    pub fn spawnedWindowsChanged(a: *App) void {
+        Server.updateSpawnTracking();
+        a.rebuildSidebar();
+    }
+
+    pub fn agentsFilterChanged(a: *App) void {
+        Server.updateSpawnTracking();
+        a.board.changed();
+        a.activity.changed();
+    }
+
     pub fn viewsChanged(a: *App) void {
         a.fillSidebarMenu();
         const st = &settings.current;
@@ -4953,6 +5514,8 @@ pub const App = struct {
         a.overview_button.setVisible(@intFromBool(st.overview));
         if (!st.agent_board and a.board.shown()) a.showBoard(false);
         if (!st.overview) a.overview.hideNow();
+        a.agentsFilterChanged();
+        if (a.group_foot) |f| f.sync();
     }
 
     /// The tab the window shows now.
@@ -5041,6 +5604,7 @@ pub const App = struct {
             a.board.frostParts(win, dx, dy, parts);
         } else if (a.workspace) |ws| ws.frostParts(win, dx, dy, parts);
         if (a.sidebarFrost()) |part| parts.append(gpa, part) catch return;
+        if (a.activity.frostPart(win, dx, dy)) |part| parts.append(gpa, part) catch return;
         // Only what is inside the window is named: Hyprland blurs nothing at all when any
         // part named lies outside it, as a card does for a moment while the window is made
         // narrower than what it holds.
@@ -5460,6 +6024,7 @@ fn menuButton(model: *gio.MenuModel, tooltip: [:0]const u8) *gtk.MenuButton {
     steadyMenu(button);
     button.setChild(icons.image(.more, 16));
     button.setMenuModel(model);
+    if (button.getPopover()) |pop| @import("../ui/popmotion.zig").attach(pop);
     button.as(gtk.Widget).setTooltipText(tooltip.ptr);
     button.as(gtk.Widget).addCssClass("icon-button");
     button.as(gtk.Widget).addCssClass("flat");
@@ -5696,8 +6261,10 @@ fn runScript(_: ?*anyopaque) callconv(.c) c_int {
             const name = it.next() orelse continue;
             const z = gpa.dupeSentinel(u8, name, 0) catch continue;
             defer gpa.free(z);
-            const param: ?*glib.Variant = if (it.next()) |arg| blk: {
-                const za = gpa.dupeSentinel(u8, arg, 0) catch continue;
+            // The rest of the line, spaces and all: some actions take two ids.
+            const arg_text = it.rest();
+            const param: ?*glib.Variant = if (arg_text.len > 0) blk: {
+                const za = gpa.dupeSentinel(u8, arg_text, 0) catch continue;
                 defer gpa.free(za);
                 break :blk glib.Variant.newString(za.ptr);
             } else if (std.mem.startsWith(u8, name, "pane-")) blk: {

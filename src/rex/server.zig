@@ -5,6 +5,7 @@ const glib = @import("glib");
 const control = @import("control.zig");
 const json = @import("../util/json.zig");
 const view = @import("view.zig");
+const lineage = @import("lineage.zig");
 const stream_mod = @import("stream.zig");
 const Control = control.Control;
 const Result = control.Result;
@@ -495,6 +496,7 @@ pub const Server = struct {
             s.refreshView(id, -1);
         } else if (eql(kind, "session_destroyed")) {
             const id = json.str(payload, "session_id") orelse return;
+            lineage.sessionGone(id);
             s.removeSession(id);
         } else if (eql(kind, "session_moved")) {
             s.call("session.list", no_args, void, {}, listed);
@@ -518,6 +520,12 @@ pub const Server = struct {
         } else if (eql(kind, "client_call_requested")) {
             // Renux never lists other servers with an action, but the action would wait for an answer.
             s.reply(json.str(payload, "call_id") orelse return, "not_supported", "Renux can't call other servers");
+        } else if (eql(kind, "client_joined")) {
+            // Every client the server admits, whatever session it then works in.
+            const client = json.get(payload, "client");
+            s.clientJoined(json.str(client, "client_id") orelse return, json.get(client, "principal"));
+        } else if (eql(kind, "client_left")) {
+            lineage.clientDisconnected(json.str(payload, "client_id") orelse return);
         } else if (eql(kind, "session_event")) {
             const session_id = json.str(payload, "session_id") orelse return;
             const event = json.get(payload, "event");
@@ -547,7 +555,37 @@ pub const Server = struct {
             s.notify(.block, id);
         } else if (eql(kind, "block_event")) {
             s.handleBlockEvent(session_id, payload orelse return);
+        } else if (eql(kind, "client_connected")) {
+            s.clientJoined(json.str(payload, "client_id") orelse return, json.get(payload, "principal"));
+        } else if (eql(kind, "client_disconnected")) {
+            lineage.clientDisconnected(json.str(payload, "client_id") orelse return);
+        } else if (eql(kind, "block_owner_changed")) {
+            if (!eql(json.str(payload, "reason") orelse "", "create")) return;
+            lineage.blockCreated(json.str(payload, "block_id") orelse return, json.str(payload, "owner") orelse return);
         }
+    }
+
+    /// A client connected: if it runs in one of this server's panes, what it makes is traced
+    /// to that pane's window.
+    fn clientJoined(s: *const Server, client_id: []const u8, principal: ?json.Value) void {
+        if (!s.tracksSpawns()) return;
+        // A process id means something here only for a program on this computer.
+        if (!eql(json.str(principal, "transport") orelse "", "unix")) return;
+        lineage.clientConnected(client_id, json.int(principal, "pid") orelse return);
+    }
+
+    /// Whether windows opened from this server's panes are traced to the window that asked for
+    /// them: when the person wants them grouped, and only for the server on this computer,
+    /// whose clients' process ids are this computer's.
+    fn tracksSpawns(s: *const Server) bool {
+        return lineage.enabled.load(.monotonic) and std.mem.startsWith(u8, s.url, "unix://");
+    }
+
+    /// The reader needs the setting before the first short-lived Rex client connects.
+    pub fn updateSpawnTracking() void {
+        const st = &@import("../settings/settings.zig").current;
+        const on = st.group_spawned_windows or st.board_subagents == .hidden or (st.agent_board and st.board_subagents == .grouped);
+        lineage.enabled.store(on, .monotonic);
     }
 
     // Block details: status, program, folder and title.
@@ -1011,6 +1049,7 @@ pub const Server = struct {
             s.notify(.sessions, null);
         };
         for (v.windows) |w| for (w.layers) |l| for (l.blocks) |blk| if (blk.isTerminal()) s.readDetails(v.session_id, blk.id);
+        if (s.tracksSpawns()) _ = lineage.viewChanged(v);
         s.notify(.view, v.session_id);
         if (emptied) s.destroySession(v.session_id);
     }

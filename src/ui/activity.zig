@@ -8,12 +8,16 @@ const std = @import("std");
 const gtk = @import("gtk");
 const gobject = @import("gobject");
 const glib = @import("glib");
+const graphene = @import("graphene");
+const wayland = @import("../platform/wayland.zig");
 const app_mod = @import("../app/app.zig");
 const settings = @import("../settings/settings.zig");
+const lineage = @import("../rex/lineage.zig");
 const blockicon = @import("../icons/blockicon.zig");
 const programs = @import("../icons/programs.zig");
 const Server = @import("../rex/server.zig").Server;
 const board = @import("board.zig");
+const art = @import("../settings/settings_art.zig");
 const K = @import("../terminal/keys.zig");
 const StatusKind = @import("../rex/server.zig").StatusKind;
 
@@ -45,6 +49,8 @@ pub const Activity = struct {
     rebuild_source: c_uint = 0,
     /// Keeps "4 min" beside each row up to date while the panel is open.
     clock: c_uint = 0,
+    /// Says again where to blur once the panel has finished sliding in or out.
+    settle: c_uint = 0,
     /// What the rows show now, as `lookOf` sums it up.
     look: u64 = 0,
     targets: std.ArrayList(*Target) = .empty,
@@ -68,20 +74,25 @@ pub const Activity = struct {
         title.setXalign(0);
         title.as(gtk.Widget).setHexpand(1);
         head.append(title.as(gtk.Widget));
-        const by = gtk.Box.new(.horizontal, 0);
-        by.as(gtk.Widget).addCssClass("linked");
-        const by_priority = gtk.ToggleButton.newWithLabel("Priority");
-        const by_session = gtk.ToggleButton.newWithLabel("Session");
-        by_session.setGroup(by_priority);
-        by_priority.setActive(1);
-        by.append(by_priority.as(gtk.Widget));
-        by.append(by_session.as(gtk.Widget));
-        head.append(by.as(gtk.Widget));
         panel.append(head.as(gtk.Widget));
 
-        const idle = gtk.CheckButton.newWithLabel("Show idle programs");
-        idle.as(gtk.Widget).addCssClass("activity-idle");
-        panel.append(idle.as(gtk.Widget));
+        // Pills, as the board's and the overview's grouping buttons are: how the rows are
+        // grouped, and whether idle programs are listed too.
+        const pills = gtk.Box.new(.horizontal, 6);
+        pills.as(gtk.Widget).addCssClass("activity-pills");
+        const by_priority = pill("By priority");
+        const by_session = pill("By session");
+        by_session.setGroup(by_priority);
+        by_priority.setActive(1);
+        pills.append(by_priority.as(gtk.Widget));
+        pills.append(by_session.as(gtk.Widget));
+        const gap = gtk.Box.new(.horizontal, 0);
+        gap.as(gtk.Widget).setHexpand(1);
+        pills.append(gap.as(gtk.Widget));
+        const idle = pill("Idle");
+        idle.as(gtk.Widget).setTooltipText("Show programs that report nothing");
+        pills.append(idle.as(gtk.Widget));
+        panel.append(pills.as(gtk.Widget));
 
         const list = gtk.ListBox.new();
         list.as(gtk.Widget).addCssClass("activity-list");
@@ -92,15 +103,34 @@ pub const Activity = struct {
         scroller.as(gtk.Widget).setVexpand(1);
         scroller.setChild(list.as(gtk.Widget));
         panel.append(scroller.as(gtk.Widget));
-        const hint = gtk.Label.new("J K  move     Enter  go     Esc  close");
+        // The keys, each on a cap, with what it does.
+        const hint = gtk.Box.new(.horizontal, 5);
         hint.as(gtk.Widget).addCssClass("activity-hint");
+        hint.as(gtk.Widget).setHalign(.center);
+        for ([_][2][:0]const u8{ .{ "J K", "move" }, .{ "Enter", "go" }, .{ "Esc", "close" } }, 0..) |pair, i| {
+            const cap = gtk.Label.new(pair[0].ptr);
+            cap.as(gtk.Widget).addCssClass("activity-key");
+            if (i > 0) cap.as(gtk.Widget).setMarginStart(10);
+            hint.append(cap.as(gtk.Widget));
+            const word = gtk.Label.new(pair[1].ptr);
+            word.as(gtk.Widget).addCssClass("activity-key-word");
+            hint.append(word.as(gtk.Widget));
+        }
         panel.append(hint.as(gtk.Widget));
 
         act.* = .{ .app = a, .panel = panel.as(gtk.Widget), .list = list };
         _ = gtk.ToggleButton.signals.toggled.connect(by_session, *Activity, &groupingToggled, act, .{});
-        _ = gtk.CheckButton.signals.toggled.connect(idle, *Activity, &idleToggled, act, .{});
+        _ = gtk.ToggleButton.signals.toggled.connect(idle, *Activity, &idleToggled, act, .{});
         _ = gtk.ListBox.signals.row_activated.connect(list, *Activity, &rowActivated, act, .{});
         return act;
+    }
+
+    fn pill(text: [:0]const u8) *gtk.ToggleButton {
+        const b = gtk.ToggleButton.newWithLabel(text.ptr);
+        b.as(gtk.Widget).addCssClass("pill");
+        b.as(gtk.Widget).addCssClass("activity-pill");
+        b.as(gtk.Widget).setFocusable(0);
+        return b;
     }
 
     pub fn widget(act: *Activity) *gtk.Widget {
@@ -117,6 +147,11 @@ pub const Activity = struct {
         // next opens.
         if (act.open) act.rebuild();
         if (act.open) act.panel.addCssClass("shown") else act.panel.removeCssClass("shown");
+        // The desktop blurs behind it while it is open: said now, and again once it has slid
+        // into place or faded away.
+        act.app.frost();
+        if (act.settle != 0) _ = glib.Source.remove(act.settle);
+        act.settle = glib.timeoutAdd(260, &settled, act);
         act.panel.setCanTarget(@intFromBool(act.open));
         act.panel.setCanFocus(@intFromBool(act.open));
         if (act.clock != 0) _ = glib.Source.remove(act.clock);
@@ -130,6 +165,21 @@ pub const Activity = struct {
             // The keyboard doesn't stay on a row or a button of a panel that is gone.
             ws.grabFocus();
         }
+    }
+
+    fn settled(data: ?*anyopaque) callconv(.c) c_int {
+        const act: *Activity = @ptrCast(@alignCast(data.?));
+        act.settle = 0;
+        act.app.frost();
+        return 0;
+    }
+
+    /// Where the panel is, for the desktop to blur behind it, while it is open.
+    pub fn frostPart(act: *Activity, target: *gtk.Widget, dx: f64, dy: f64) ?wayland.Part {
+        if (!act.open or act.panel.getMapped() == 0) return null;
+        var at: graphene.Rect = undefined;
+        if (act.panel.computeBounds(target, &at) == 0) return null;
+        return .{ .x = at.f_origin.f_x + dx, .y = at.f_origin.f_y + dy, .w = at.f_size.f_width, .h = at.f_size.f_height, .radius = 12 };
     }
 
     fn ticked(data: ?*anyopaque) callconv(.c) c_int {
@@ -224,7 +274,7 @@ pub const Activity = struct {
         act.rebuild();
     }
 
-    fn idleToggled(b: *gtk.CheckButton, act: *Activity) callconv(.c) void {
+    fn idleToggled(b: *gtk.ToggleButton, act: *Activity) callconv(.c) void {
         act.show_idle = b.getActive() != 0;
         act.rebuild();
     }
@@ -273,6 +323,8 @@ pub const Activity = struct {
             for (s.sessions.items) |session| {
                 const v = s.sessionView(session.id) orelse continue;
                 for (v.windows) |w| for (w.layers) |l| for (l.blocks) |b| {
+                    // An orchestrator's helpers stay out of it when the person asks.
+                    if (settings.current.board_subagents == .hidden and !h.remote() and lineage.isSpawned(v, w.id)) continue;
                     const info = s.blockInfo(b.id) orelse continue;
                     const rank = rankOf(info);
                     if (rank >= 4 and !act.show_idle) continue;
@@ -337,36 +389,72 @@ pub const Activity = struct {
             return;
         }
         var last_heading: []const u8 = "";
-        for (items.items) |it| {
-            const heading: []const u8 = if (act.grouping == .session) it.session_label else switch (it.rank) {
-                0 => "Needs you",
-                1 => "Failed",
-                2 => "Working",
-                3 => "Done",
-                else => "Idle",
-            };
+        for (items.items, 0..) |it, i| {
+            const heading = act.headingOf(it);
             if (!std.mem.eql(u8, heading, last_heading)) {
                 last_heading = heading;
-                const z = gpa.dupeSentinel(u8, heading, 0) catch continue;
-                defer gpa.free(z);
-                const label = gtk.Label.new(z.ptr);
-                label.as(gtk.Widget).addCssClass("activity-heading");
-                label.setXalign(0);
-                const row = gtk.ListBoxRow.new();
-                row.setActivatable(0);
-                row.as(gtk.Widget).setFocusable(0);
-                row.setChild(label.as(gtk.Widget));
-                act.list.append(row.as(gtk.Widget));
+                // How many rows are under it.
+                var count: usize = 0;
+                for (items.items[i..]) |later| {
+                    if (!std.mem.eql(u8, act.headingOf(later), heading)) break;
+                    count += 1;
+                }
+                act.addHeading(heading, it.rank, count);
             }
             act.addRow(it);
         }
+    }
+
+    fn headingOf(act: *const Activity, it: Item) []const u8 {
+        return if (act.grouping == .session) it.session_label else switch (it.rank) {
+            0 => "Needs you",
+            1 => "Failed",
+            2 => "Working",
+            3 => "Done",
+            else => "Idle",
+        };
+    }
+
+    /// A group's heading, as a board column's: its state's mark, by priority, its name and
+    /// how many rows it has.
+    fn addHeading(act: *Activity, heading: []const u8, rank: u8, count: usize) void {
+        const z = gpa.dupeSentinel(u8, heading, 0) catch return;
+        defer gpa.free(z);
+        const line = gtk.Box.new(.horizontal, 7);
+        line.as(gtk.Widget).addCssClass("activity-heading");
+        if (act.grouping == .priority) line.append(art.statusSized(switch (rank) {
+            0 => .blocked,
+            1 => .failed,
+            2 => .working,
+            3 => .done,
+            else => .idle,
+        }, 18));
+        const label = gtk.Label.new(z.ptr);
+        label.as(gtk.Widget).addCssClass("activity-heading-title");
+        label.setXalign(0);
+        label.setEllipsize(.end);
+        label.as(gtk.Widget).setHexpand(1);
+        line.append(label.as(gtk.Widget));
+        var nbuf: [16]u8 = undefined;
+        const count_text: [:0]const u8 = std.fmt.bufPrintSentinel(&nbuf, "{d}", .{count}, 0) catch "";
+        const n = gtk.Label.new(count_text.ptr);
+        n.as(gtk.Widget).addCssClass("activity-count");
+        line.append(n.as(gtk.Widget));
+        const row = gtk.ListBoxRow.new();
+        row.setActivatable(0);
+        row.as(gtk.Widget).setFocusable(0);
+        row.as(gtk.Widget).addCssClass("activity-heading-row");
+        row.setChild(line.as(gtk.Widget));
+        act.list.append(row.as(gtk.Widget));
     }
 
     fn addRow(act: *Activity, it: Item) void {
         const s = it.host.server;
         const info = s.blockInfo(it.block_id) orelse return;
         const line = gtk.Box.new(.horizontal, 10);
-        line.append(blockicon.create(s, it.block_id, 18));
+        const icon = blockicon.create(s, it.block_id, 20);
+        icon.setValign(.center);
+        line.append(icon);
         const text = gtk.Box.new(.vertical, 1);
         text.as(gtk.Widget).setHexpand(1);
         var tbuf: [256]u8 = undefined;

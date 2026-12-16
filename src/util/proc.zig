@@ -29,12 +29,19 @@ fn launcher(flags: gio.SubprocessFlags) *gio.SubprocessLauncher {
     return l;
 }
 
-fn spawn(argv: []const [:0]const u8, flags: gio.SubprocessFlags) ?*gio.Subprocess {
+fn spawn(argv: []const [:0]const u8, flags: gio.SubprocessFlags, repo: ?[:0]const u8) ?*gio.Subprocess {
     if (argv.len == 0 or argv.len > max_args) return null;
     var args: [max_args + 1]?[*:0]const u8 = @splat(null);
     for (argv, 0..) |a, i| args[i] = a.ptr;
     const l = launcher(flags);
     defer l.as(gobject.Object).unref();
+    if (repo) |path| {
+        // Ask about the pane's checkout, not the one Renux was launched from.
+        l.setCwd(path.ptr);
+        inline for (.{ "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GH_REPO" }) |name| l.unsetenv(name);
+        l.setenv("GH_PROMPT_DISABLED", "1", 1);
+        l.setenv("GH_NO_UPDATE_NOTIFIER", "1", 1);
+    }
     var err: ?*glib.Error = null;
     const proc = l.spawnv(@ptrCast(&args), &err);
     if (err) |e| e.free();
@@ -44,8 +51,13 @@ fn spawn(argv: []const [:0]const u8, flags: gio.SubprocessFlags) ?*gio.Subproces
 /// Runs a command and tells `done` what it printed, once, later. False if it couldn't be
 /// started at all, such as when the program isn't installed; `done` isn't called then.
 pub fn run(argv: []const [:0]const u8, ctx: ?*anyopaque, done: Done) bool {
+    return runInRepo(null, argv, ctx, done);
+}
+
+/// Like `run`, with Git and GitHub CLI looking at a particular local folder.
+pub fn runInRepo(repo: ?[:0]const u8, argv: []const [:0]const u8, ctx: ?*anyopaque, done: Done) bool {
     const job = gpa.create(Job) catch return false;
-    const proc = spawn(argv, .{ .stdout_pipe = true, .stderr_silence = true }) orelse {
+    const proc = spawn(argv, .{ .stdout_pipe = true, .stderr_silence = true }, repo) orelse {
         gpa.destroy(job);
         return false;
     };
@@ -57,7 +69,7 @@ pub fn run(argv: []const [:0]const u8, ctx: ?*anyopaque, done: Done) bool {
 
 /// Starts a command and leaves it to run, for ones that outlive the click that started them.
 pub fn start(argv: []const [:0]const u8) bool {
-    const proc = spawn(argv, .{ .stdout_silence = true, .stderr_silence = true }) orelse return false;
+    const proc = spawn(argv, .{ .stdout_silence = true, .stderr_silence = true }, null) orelse return false;
     proc.as(gobject.Object).unref();
     return true;
 }

@@ -19,6 +19,7 @@ const programs = @import("../icons/programs.zig");
 const Icon = @import("../icons/program_icons.zig").Icon;
 const settings = @import("../settings/settings.zig");
 const draw_util = @import("../util/draw.zig");
+const popmotion = @import("popmotion.zig");
 
 const gpa = std.heap.c_allocator;
 
@@ -26,6 +27,9 @@ const gpa = std.heap.c_allocator;
 /// after the pointer leaves the row, which is the time it has to reach the card.
 const delay_ms = 450;
 const grace_ms = 220;
+/// With a card already showing, how long the pointer rests on another row before the card
+/// moves there: long enough that sweeping down the sidebar doesn't stop at every row.
+const switch_ms = 70;
 
 /// The most panes a card lists.
 const max_panes = 8;
@@ -35,6 +39,8 @@ var card: ?*gtk.Popover = null;
 var timer: c_uint = 0;
 var waiting: ?*Ctx = null;
 var closing: c_uint = 0;
+/// While the card fades on its way out (`popmotion.leave`).
+var fading: c_uint = 0;
 var over_card = false;
 /// What the widgets of the card now showing point at: pane names, ids, the layout's boxes.
 var shown: ?std.heap.ArenaAllocator = null;
@@ -95,7 +101,9 @@ fn entered(_: *gtk.EventControllerMotion, _: f64, _: f64, ctx: *Ctx) callconv(.c
     if (visibleCard()) |c| if (c.getParent() == ctx.row) return;
     cancel();
     waiting = ctx;
-    timer = glib.timeoutAdd(delay_ms, &fire, null);
+    // Once one card is up, the next follows the pointer almost at once rather than blinking out
+    // and making it wait again.
+    timer = glib.timeoutAdd(if (visibleCard() != null) switch_ms else delay_ms, &fire, null);
 }
 
 fn menuToggled(_: *gtk.MenuButton, _: *gobject.ParamSpec, ctx: *Ctx) callconv(.c) void {
@@ -151,11 +159,25 @@ fn leaveSoon() void {
 fn stay() void {
     if (closing != 0) _ = glib.Source.remove(closing);
     closing = 0;
+    if (fading != 0) {
+        _ = glib.Source.remove(fading);
+        fading = 0;
+        if (card) |c| popmotion.stay(c);
+    }
 }
 
 fn leaveFire(_: ?*anyopaque) callconv(.c) c_int {
     closing = 0;
-    if (!over_card) if (card) |c| c.popdown();
+    if (over_card or visibleCard() == null) return 0;
+    const c = card orelse return 0;
+    popmotion.leave(c);
+    fading = glib.timeoutAdd(popmotion.leave_ms, &faded, null);
+    return 0;
+}
+
+fn faded(_: ?*anyopaque) callconv(.c) c_int {
+    fading = 0;
+    if (card) |c| c.popdown();
     return 0;
 }
 
@@ -292,6 +314,7 @@ fn show(ctx: *Ctx) void {
         made.as(gtk.Widget).setValign(.start);
         made.as(gtk.Widget).setCanFocus(0);
         made.as(gtk.Widget).addCssClass("hover-card");
+        popmotion.attach(made);
         // The pointer may go from the row onto the card, which stays while it is on either.
         const motion = gtk.EventControllerMotion.new();
         _ = gtk.EventControllerMotion.signals.enter.connect(motion, ?*anyopaque, &cardEntered, null, .{});
@@ -302,6 +325,8 @@ fn show(ctx: *Ctx) void {
     };
     const cw = c.as(gtk.Widget);
     if (cw.getParent() != ctx.row) {
+        // Moving from one row to the next it is there at once: it only changes place.
+        if (cw.getMapped() != 0) popmotion.skipNext(c);
         if (cw.getParent() != null) cw.unparent();
         cw.setParent(ctx.row);
     }
