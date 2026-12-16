@@ -356,6 +356,17 @@ fn switchRow(ctx: *Ctx, g: *adw.PreferencesGroup, title: [:0]const u8, field: *b
     _ = gobject.Object.signals.notify.connect(row, *Bound(bool), &toggled, t, .{ .detail = "active" });
 }
 
+/// A switch with a line under its title saying what it does.
+fn noteSwitchRow(ctx: *Ctx, g: *adw.PreferencesGroup, title: [:0]const u8, note: [:0]const u8, field: *bool, after: ?*const fn (*App) void) void {
+    const row = adw.SwitchRow.new();
+    row.as(adw.PreferencesRow).setTitle(title.ptr);
+    row.as(adw.ActionRow).setSubtitle(note.ptr);
+    row.setActive(@intFromBool(field.*));
+    g.add(row.as(gtk.Widget));
+    const t = ctx.keep(Bound(bool){ .ctx = ctx, .field = field, .after = after }) orelse return;
+    _ = gobject.Object.signals.notify.connect(row, *Bound(bool), &toggled, t, .{ .detail = "active" });
+}
+
 fn toggled(row: *adw.SwitchRow, _: *gobject.ParamSpec, t: *Bound(bool)) callconv(.c) void {
     const on = row.getActive() != 0;
     if (on == t.field.*) return;
@@ -584,6 +595,7 @@ fn effectsPage(ctx: *Ctx) *gtk.Widget {
     percentRow(ctx, see, "Terminals", &settings.current.terminal_opacity);
     switchRow(ctx, see, "Window background", &settings.current.window_background, App.applyLook);
     if (!mac) switchRow(ctx, see, "Sharp gaps", &settings.current.sharp_gaps, App.applyLook);
+    noteSwitchRow(ctx, see, "See-through pop-ups", if (mac) "Hover cards, file peeks, menus and the activity panel" else "Hover cards, file peeks, menus and the activity panel. Best where the desktop blurs behind pop-ups, as Hyprland does with blur:popups", &settings.current.popup_glass, App.applyLook);
     // On Linux the desktop does any blurring, so there's nothing for Renux to switch.
     if (mac) switchRow(ctx, see, "Blur", &settings.current.blur, App.applyLook);
     shaderRow(ctx, p);
@@ -627,9 +639,15 @@ fn themeNames(ctx: *Ctx, list: *gtk.StringList) void {
 /// settings.ini names. Under each, a slider for every number its file marks as adjustable.
 fn shaderRow(ctx: *Ctx, p: *adw.PreferencesPage) void {
     const g = group(p, "Shaders");
+    // What the pane shader is drawn on, shown while there is one to draw.
+    const targets = group(p, "Pane Shader Draws On");
+    const st = &settings.current;
+    switchRow(ctx, targets, "Panes", &st.shade_panes, App.shaderTargetsChanged);
+    switchRow(ctx, targets, "Sidebar", &st.shade_sidebar, App.shaderTargetsChanged);
+    switchRow(ctx, targets, "Agent board", &st.shade_board, App.shaderTargetsChanged);
     inline for (.{ shader_mod.Kind.pane, shader_mod.Kind.cursor }) |kind| {
         const params = group(p, "");
-        const ui = ctx.keep(ParamsUi{ .ctx = ctx, .kind = kind, .group = params }) orelse return;
+        const ui = ctx.keep(ParamsUi{ .ctx = ctx, .kind = kind, .group = params, .targets = if (kind == .pane) targets.as(gtk.Widget) else null }) orelse return;
         shaderPicker(ctx, g, ui);
         ui.rebuild();
     }
@@ -702,6 +720,8 @@ const ParamsUi = struct {
     rows: std.ArrayList(*gtk.Widget) = .empty,
     sliders: std.ArrayList(*Slider) = .empty,
     reset: ?*gtk.Button = null,
+    /// For the pane shader: the switches for what it draws on, hidden while there is none.
+    targets: ?*gtk.Widget = null,
 
     fn setting(ui: *const ParamsUi) []const u8 {
         return programOf(ui.kind).setting();
@@ -712,6 +732,7 @@ const ParamsUi = struct {
         ui.rows.clearRetainingCapacity();
         ui.sliders.clearRetainingCapacity();
         const s = ui.setting();
+        if (ui.targets) |t| t.setVisible(@intFromBool(s.len > 0));
         const params = if (s.len == 0) &[_]shader_mod.Param{} else shader_mod.paramsOf(ui.ctx.al(), s);
         ui.group.as(gtk.Widget).setVisible(@intFromBool(params.len > 0));
         if (params.len == 0) return;
@@ -1501,6 +1522,18 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     const views = group(p, "Views");
     switchRow(ctx, views, "Agent board", &st.agent_board, App.viewsChanged);
     switchRow(ctx, views, "Overview", &st.overview, App.viewsChanged);
+    noteSwitchRow(ctx, views, "Group spawned windows", "Windows a pane opens, such as an orchestrator's agents, sit under its window in the sidebar and fold away. Only on this computer's server", &st.group_spawned_windows, App.spawnedWindowsChanged);
+    const board_view = group(p, "Agent Board");
+    board_view.setDescription("Grouped nests local subagents under their parent. Hidden removes them from both the board and the activity panel.");
+    segments(ctx, board_view, "Subagents", settings.Subagents, &st.board_subagents, &.{ "Flat", "Grouped", "Hidden" }, App.agentsFilterChanged);
+    noteSwitchRow(ctx, board_view, "Attention reasons", "Label questions, permission requests and sign-in prompts when the agent reports them to Rex", &st.board_attention_reasons, App.viewsChanged);
+    noteSwitchRow(ctx, board_view, "Compact cards", "Keep messages on Attention cards and show the others on hover", &st.board_compact, App.viewsChanged);
+    noteSwitchRow(ctx, board_view, "Hide idle", "Give the other three columns the full width of the board", &st.board_hide_idle, App.viewsChanged);
+    const board = group(p, "Agent Board · Local Repositories");
+    noteSwitchRow(ctx, board, "Project names", "Show the Git project on each card and add the By project grouping option", &st.board_projects, App.viewsChanged);
+    noteSwitchRow(ctx, board, "Branch names", "Show the checked-out Git branch on each card", &st.board_branches, App.viewsChanged);
+    noteSwitchRow(ctx, board, "Git change summary", "Show tracked files and lines changed since the last commit, across the whole checkout", &st.board_git_summary, App.viewsChanged);
+    noteSwitchRow(ctx, board, "GitHub pull requests", "Look up the branch’s pull request with the signed-in GitHub CLI (gh) while the board is open", &st.board_pull_requests, App.viewsChanged);
     const experiments = group(p, "Experiments");
     switchRow(ctx, experiments, "Smooth scrolling in full-screen programs", &st.program_scroll_glide, App.redrawAllPub);
     return p.as(gtk.Widget);

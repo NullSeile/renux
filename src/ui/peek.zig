@@ -23,6 +23,7 @@ const settings = @import("../settings/settings.zig");
 const stream = @import("../rex/stream.zig");
 const Server = @import("../rex/server.zig").Server;
 
+const popmotion = @import("popmotion.zig");
 const gpa = std.heap.c_allocator;
 /// How many of a file's lines the peek has room for. A picture gets the same room.
 const shown_lines = 13;
@@ -30,8 +31,6 @@ const shown_lines = 13;
 var open: ?*Peek = null;
 /// The peek on its way out, on screen while it fades. One at a time.
 var closing: ?*Peek = null;
-/// How long the way out takes, in milliseconds; `peek-out` in the app's CSS runs as long.
-const leave_ms = 200;
 
 /// Shows the peek by `at`, a place in `parent`. `target` is a path as the pane wrote it, with
 /// `:LINE` after it when the pane named a line.
@@ -205,6 +204,7 @@ const Peek = struct {
         // GTK would close it for a click anywhere else, but at once, with no time to fade.
         // The peek closes itself instead: see `watch`.
         pop.setAutohide(0);
+        popmotion.attach(pop);
         // Ours to keep until the popover has been taken off its parent.
         _ = pop.as(gobject.Object).ref();
 
@@ -316,8 +316,8 @@ const Peek = struct {
         if (closing) |old| old.remove();
         closing = p;
         w.setCanTarget(0);
-        w.addCssClass("leaving");
-        p.timer = glib.timeoutAdd(leave_ms, &faded, p);
+        popmotion.leave(p.pop);
+        p.timer = glib.timeoutAdd(popmotion.leave_ms, &faded, p);
     }
 
     fn faded(data: ?*anyopaque) callconv(.c) c_int {

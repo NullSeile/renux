@@ -23,8 +23,15 @@ pub const TabPosition = enum { left, right, above };
 pub const BoldItalic = enum { fonts, plain };
 pub const PaddingColor = enum { terminal, theme };
 /// How the overview and the agent board gather their tabs and cards: not at all, under each
-/// session's name, or under each host's.
-pub const Grouping = enum { none, session, host };
+/// session's name, under each host's, or (on the board only) by Git project.
+pub const Grouping = enum { none, session, host, project };
+pub const Subagents = enum { flat, grouped, hidden };
+
+/// Remember the last choice without grouping by a field the person has switched off.
+pub fn boardGrouping() Grouping {
+    if (current.board_grouping == .project and !current.board_projects) return .none;
+    return current.board_grouping;
+}
 
 /// What a host is shown as beside its name: the kind of computer it is.
 pub const HostIcon = enum { laptop, desktop, server, cloud, storage, board, router, phone, home, work, game, lab };
@@ -89,6 +96,11 @@ pub const Settings = struct {
     /// The shader drawn once over the whole window at its one cursor, which moves from pane to
     /// pane with the keyboard; empty for none.
     cursor_shader: []u8,
+    /// What the pane shader is drawn on, while there is one: the panes, the sidebar and the
+    /// agent board's columns, each on its own.
+    shade_panes: bool = true,
+    shade_sidebar: bool = true,
+    shade_board: bool = true,
     /// The shaders' sliders: `shader|NAME|value` entries, split by `;`.
     shader_params: []u8,
     /// Extra pixels between characters; negative brings them closer.
@@ -107,6 +119,10 @@ pub const Settings = struct {
     /// the room between the cards too. Hyprland (0.57) draws all of a window that names what
     /// to blur again on its every update, however small, so this costs smoothness there.
     sharp_gaps: bool = false,
+    /// Whether pop-ups (the hover card, file peeks, menus) are see-through, about as much as the
+    /// window. Readable only where the desktop blurs behind them: on Hyprland that is its
+    /// `decoration:blur:popups` setting.
+    popup_glass: bool = false,
     /// The sidebar's width in pixels, set by dragging its edge.
     sidebar_width: f64 = 292,
     /// How far a trackpad's movement scrolls a terminal, as a multiple of the fingers' own.
@@ -180,8 +196,14 @@ pub const Settings = struct {
     /// Colors 16 to 255 made from the theme's own 16, so they match it.
     extended_palette: bool = false,
     copy_animation: bool = true,
-    /// The agent board lists each column's cards under their sessions' names, or their hosts'.
     board_grouping: Grouping = .none,
+    board_attention_reasons: bool = false,
+    board_compact: bool = false,
+    board_hide_idle: bool = false,
+    board_git_summary: bool = false,
+    board_projects: bool = false,
+    board_branches: bool = false,
+    board_pull_requests: bool = false,
     /// Where the three dividers between the board's four columns are, as parts of its width.
     board_split_1: f64 = 0.25,
     board_split_2: f64 = 0.5,
@@ -191,6 +213,11 @@ pub const Settings = struct {
     keep_awake_while_working: bool = false,
     overview: bool = false,
     program_scroll_glide: bool = false,
+    /// The sidebar shows windows that a pane opened, such as an orchestrator's agents, under
+    /// the window they were opened from, where they can be folded away.
+    group_spawned_windows: bool = false,
+    /// Hidden also keeps spawned agents off the activity panel, as the old switch did.
+    board_subagents: Subagents = .flat,
     /// Link schemes, such as vscode, that open their app without asking.
     trusted_schemes: std.ArrayList([]u8) = .empty,
     tab_position: TabPosition = .left,
@@ -422,6 +449,8 @@ fn readScalars(kf: *glib.KeyFile, s: *Settings) void {
             else => enumOf(T, kf, key, comptime attrs.defaultValue(T).?),
         };
     }
+    if (s.overview_grouping == .project) s.overview_grouping = .none;
+    if (kf.hasKey("renux", "board-subagents", null) == 0 and boolean(kf, "hide-spawned-agents", false)) s.board_subagents = .hidden;
 }
 
 fn writeScalars(kf: *glib.KeyFile, s: *const Settings) error{OutOfMemory}!void {
@@ -1075,6 +1104,43 @@ test "a save keeps what another window wrote, unknown keys and comments" {
     try std.testing.expect(std.mem.indexOf(u8, text, "labels=box;") != null);
     // What this window didn't change isn't written at all.
     try std.testing.expect(std.mem.indexOf(u8, text, "font=") == null);
+}
+
+test "the former hide-spawned-agents switch is respected until a display mode is chosen" {
+    const root = try testFolder("[renux]\nhide-spawned-agents=true\n");
+    defer removeTestFolder(root);
+    load();
+    try std.testing.expectEqual(Subagents.hidden, current.board_subagents);
+    current.board_subagents = .flat;
+    save();
+    flush();
+    load();
+    try std.testing.expectEqual(Subagents.flat, current.board_subagents);
+}
+
+test "board Git details are opt-in and project grouping is only for the board" {
+    const root = try testFolder("[renux]\nboard-grouping=project\noverview-grouping=project\n");
+    defer removeTestFolder(root);
+    load();
+    try std.testing.expectEqual(Subagents.flat, current.board_subagents);
+    try std.testing.expect(!current.board_projects and !current.board_branches and !current.board_pull_requests);
+    try std.testing.expect(!current.board_attention_reasons and !current.board_compact and !current.board_hide_idle and !current.board_git_summary);
+    try std.testing.expectEqual(Grouping.none, boardGrouping());
+    try std.testing.expectEqual(Grouping.none, current.overview_grouping);
+    current.board_subagents = .grouped;
+    current.board_projects = true;
+    current.board_pull_requests = true;
+    current.board_attention_reasons = true;
+    current.board_compact = true;
+    current.board_hide_idle = true;
+    current.board_git_summary = true;
+    save();
+    flush();
+    load();
+    try std.testing.expectEqual(Grouping.project, boardGrouping());
+    try std.testing.expectEqual(Subagents.grouped, current.board_subagents);
+    try std.testing.expect(!current.board_branches and current.board_pull_requests);
+    try std.testing.expect(current.board_attention_reasons and current.board_compact and current.board_hide_idle and current.board_git_summary);
 }
 
 test "grouping by session from before By host is kept, and a newer choice wins" {

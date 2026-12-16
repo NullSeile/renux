@@ -485,7 +485,7 @@ pub const ShaderSource = extern struct {
         const v = self.view orelse return children(w, sn);
         // The shader's view shows what this drew, so it draws again after this does.
         defer if (v.shader_view) |sv| sv.as(gtk.Widget).queueDraw();
-        if (!shader.pane.active()) {
+        if (!shader.shades(.panes)) {
             v.shader_drawn = false;
             return children(w, sn);
         }
@@ -586,7 +586,7 @@ const ShaderView = extern struct {
 
     fn snapshot(self: *Self, sn: *gtk.Snapshot) callconv(.c) void {
         const v = self.view orelse return;
-        if (!v.shader_drawn or !shader.pane.active()) return;
+        if (!v.shader_drawn or !shader.shades(.panes)) return;
         const focused = v.widget().hasFocus() != 0;
         var look = v.shader_look;
         look.cursor[0] += v.shader_origin[0];
@@ -986,7 +986,7 @@ pub const TermView = struct {
     /// The custom shader's picture of the pane, laid over the card's content.
     /// The outline of the pane's glass as its shader leaves it, while one is drawing it.
     pub fn blurOutline(v: *TermView) ?*const shader.Shape {
-        if (!v.shader_drawn or !shader.pane.active()) return null;
+        if (!v.shader_drawn or !shader.shades(.panes)) return null;
         return shader.measureShape(&v.shader_pane);
     }
 
@@ -2551,6 +2551,7 @@ pub const TermView = struct {
         const pop = gtk.PopoverMenu.newFromModel(menu.as(gio.MenuModel));
         pop.as(gtk.Widget).setParent(v.widget());
         pop.as(gtk.Popover).setHasArrow(0);
+        @import("../ui/popmotion.zig").attach(pop.as(gtk.Popover));
         const r: gdk.Rectangle = .{ .f_x = @intFromFloat(x), .f_y = @intFromFloat(y), .f_width = 1, .f_height = 1 };
         pop.as(gtk.Popover).setPointingTo(&r);
         pop.as(gtk.Popover).popup();

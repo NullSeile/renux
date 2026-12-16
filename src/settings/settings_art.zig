@@ -500,6 +500,15 @@ fn runs(cr: *cairo.Context, layout: *pango.Layout, font: *const termview.Font, x
 // Status marks.
 
 /// A round colored mark for one kind of program status, as the sidebar's dots color them.
+/// The same mark, `px` across, for a heading in a list.
+pub fn statusSized(kind: Status, px: c_int) *gtk.Widget {
+    const w = status(kind);
+    const area: *gtk.DrawingArea = @ptrCast(w);
+    area.setContentWidth(px);
+    area.setContentHeight(px);
+    return w;
+}
+
 pub fn status(kind: Status) *gtk.Widget {
     const area = gtk.DrawingArea.new();
     area.setContentWidth(30);
@@ -524,12 +533,14 @@ fn drawStatus(_: *gtk.DrawingArea, cr: *cairo.Context, wi: c_int, hi: c_int, dat
     cr.arc(cx, cy, r, 0, 2 * std.math.pi);
     cr.fill();
     rgb(cr, 0xffffff, 1);
-    cr.setLineWidth(2.2);
+    // The marks were drawn for the board's 30-pixel dot; a smaller dot gets them smaller too.
+    const k = r / 14;
+    cr.setLineWidth(2.2 * k);
     cr.setLineCap(.round);
     cr.setLineJoin(.round);
     switch (kind) {
         .working => inline for (.{ -5.0, 0.0, 5.0 }) |dx| {
-            cr.arc(cx + dx, cy, 1.7, 0, 2 * std.math.pi);
+            cr.arc(cx + dx * k, cy, 1.7 * k, 0, 2 * std.math.pi);
             cr.fill();
         },
         .blocked => {
@@ -543,7 +554,7 @@ fn drawStatus(_: *gtk.DrawingArea, cr: *cairo.Context, wi: c_int, hi: c_int, dat
             cr.moveTo(cx, cy - r * 0.5);
             cr.lineTo(cx, cy + r * 0.1);
             cr.stroke();
-            cr.arc(cx, cy + r * 0.5, 1.4, 0, 2 * std.math.pi);
+            cr.arc(cx, cy + r * 0.5, 1.4 * k, 0, 2 * std.math.pi);
             cr.fill();
         },
         .idle => {

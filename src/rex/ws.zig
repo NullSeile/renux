@@ -42,6 +42,9 @@ pub const Options = struct {
     protocol: []const u8,
     /// A binary message sent as soon as the connection opens.
     first_message: ?[]const u8 = null,
+    /// Sees each whole text message on the reader thread, before the main loop does, for what
+    /// can't wait for it.
+    peek: ?*const fn (data: []const u8) void = null,
 };
 
 /// The wait before retry number `retries`, doubling from `base` up to `cap`; counts the retry.
@@ -59,6 +62,7 @@ pub const Socket = struct {
     path: []u8,
     protocol: []u8,
     first_message: ?[]u8,
+    peek: ?*const fn (data: []const u8) void = null,
     cancellable: *gio.Cancellable,
     /// Guards everything below.
     lock: glib.Mutex = undefined,
@@ -95,7 +99,7 @@ pub const Socket = struct {
         errdefer gpa.free(protocol);
         const first = if (opts.first_message) |m| try gpa.dupe(u8, m) else null;
         errdefer if (first) |m| gpa.free(m);
-        s.* = .{ .handler = handler, .url = url, .path = path, .protocol = protocol, .first_message = first, .cancellable = gio.Cancellable.new() };
+        s.* = .{ .handler = handler, .url = url, .path = path, .protocol = protocol, .first_message = first, .peek = opts.peek, .cancellable = gio.Cancellable.new() };
         s.lock.init();
         s.out_cond.init();
         s.in_cond.init();
@@ -447,6 +451,7 @@ fn run(s: *Socket, ending: *Ending) !void {
                 if (message.items.len + payload.len > max_message_bytes) return error.Closed;
                 try message.appendSlice(gpa, payload);
                 if (fin) {
+                    if (!message_binary) if (s.peek) |f| f(message.items);
                     post(s, .{ .message = .{ .binary = message_binary, .data = message.items } });
                     message.clearRetainingCapacity();
                 }

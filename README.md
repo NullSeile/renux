@@ -107,6 +107,29 @@ rex.bind("ctrl+a>shift+o", "client.overview.toggle") -- every tab at once
 The overview and the agent board are off until you switch them on in Settings, under
 Developer. The overview is in the command palette too, and has a button at the foot of the
 sidebar.
+
+Under **Developer → Agent Board → Subagents**, **Flat** (the default) gives each agent a
+card. **Grouped** lists local subagents under the agent that opened their windows. Click
+the subagent count or press `z` to fold or expand the list. Click a row or press Enter
+to jump to its pane. Blocked or failed subagents get their own **Attention** cards even
+when folded. Renux can only group windows whose parent it saw or remembers. **Hidden**
+keeps known subagents off both the board and the activity panel, as the former **Hide
+spawned agents** switch did. The sidebar's **Group spawned windows** switch is independent.
+
+Under **Developer → Agent Board**, **Attention reasons** shows whether an agent reported a
+question, permission request or sign-in prompt to Rex. **Compact cards** keeps messages on
+Attention cards and moves the others to hover. **Hide idle** gives the board's full width
+to Running, Attention and Done.
+
+Under **Agent Board · Local Repositories**, project names, branches, Git change summaries
+and GitHub pull requests are independent switches. Project names enable **By project**,
+which keeps linked Git worktrees together. The summary counts tracked changes since the last
+commit across the whole checkout, not just an individual agent's edits. Untracked files are
+excluded. PR links use the signed-in GitHub CLI (`gh`). Click the PR
+number or press `p` to open it. Click the rest of the card or press Enter to jump to the
+pane. Lookups run in the background while the board is open. Remote panes and folders
+outside Git repositories keep the usual session and path.
+
 In the overview, the arrow keys or `h` `j` `k` `l` move between tabs, Enter goes to one and
 Escape goes back. `x` closes the tab the ring is on, `c` opens a new tab in its session and
 goes to it, and `s` groups the tabs by session, then by host, then not at all.

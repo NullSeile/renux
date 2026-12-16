@@ -559,12 +559,26 @@ pub fn updateInput(p: *Pane, widget: *gtk.Widget, node: *gsk.RenderNode) bool {
     return true;
 }
 
+/// What the pane shader can be drawn on, each switched on its own in Settings.
+pub const Target = enum(c_int) { panes, sidebar, board };
+
+/// Whether the pane shader draws `target` now: there is one, and the person wants it there.
+pub fn shades(target: Target) bool {
+    const st = &settings.current;
+    const wanted = switch (target) {
+        .panes => st.shade_panes,
+        .sidebar => st.shade_sidebar,
+        .board => st.shade_board,
+    };
+    return wanted and pane.active();
+}
+
 /// Whether the cursor shader draws in the panes' pictures, under their shader, rather than on
 /// the window's cursor layer: then a pane's shader bends and tints the cursor as it does the
 /// text, as in Ghostty, where one shader runs after the other. A smear no longer crosses from
 /// one pane to the next.
 pub fn cursorInPanes() bool {
-    return pane.active() and cursor.active();
+    return shades(.panes) and cursor.active();
 }
 
 /// Whether the pane with the keyboard should draw another frame now, for either shader.

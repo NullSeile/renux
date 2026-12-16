@@ -419,7 +419,7 @@ pub const Overview = struct {
             's' => o.setGrouping(switch (settings.current.overview_grouping) {
                 .none => .session,
                 .session => .host,
-                .host => .none,
+                .host, .project => .none,
             }),
             else => return false,
         }

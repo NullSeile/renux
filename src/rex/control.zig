@@ -87,7 +87,9 @@ pub const Control = struct {
         const own_token = if (reconnect_token) |t| try gpa.dupe(u8, t) else null;
         errdefer if (own_token) |t| gpa.free(t);
         c.* = .{ .socket = undefined, .listener = listener, .label = own_label, .version = own_version, .token = own_token, .revision = revision };
-        c.socket = try ws.Socket.open(.{ .url = url, .path = "/api/control", .protocol = protocol }, .{
+        // On this computer, a program that connects is looked at at once, while it still runs.
+        const peek: ?*const fn ([]const u8) void = if (std.mem.startsWith(u8, url, "unix://")) @import("lineage.zig").peekMessage else null;
+        c.socket = try ws.Socket.open(.{ .url = url, .path = "/api/control", .protocol = protocol, .peek = peek }, .{
             .ctx = c,
             .on_open = onOpen,
             .on_message = onMessage,
