@@ -60,7 +60,14 @@ const Ctx = struct {
     /// The drawings that follow the settings: each is drawn again when a setting changes.
     drawings: std.ArrayList(*gtk.Widget) = .empty,
     icon_sample: ?*gtk.Widget = null,
+    collapse_row: ?*gtk.Widget = null,
     shortcuts_page: shortcuts.Page,
+
+    fn syncCollapseRow(ctx: *Ctx) void {
+        const row = ctx.collapse_row orelse return;
+        const st = &settings.current;
+        row.setSensitive(@intFromBool(st.group_spawned_windows or (st.agent_board and st.board_subagents == .grouped)));
+    }
 
     fn al(ctx: *Ctx) std.mem.Allocator {
         return ctx.arena.allocator();
@@ -207,6 +214,7 @@ fn Bound(comptime T: type) type {
         fn changed(b: *@This()) void {
             settings.save();
             if (b.after) |f| f(b.ctx.app);
+            b.ctx.syncCollapseRow();
             redrawArt(b.ctx);
         }
     };
@@ -354,23 +362,24 @@ fn rowButton(label: [:0]const u8) *gtk.Button {
 
 /// A switch bound to one of the settings, with an optional follow-up when it changes.
 fn switchRow(ctx: *Ctx, g: *adw.PreferencesGroup, title: [:0]const u8, field: *bool, after: ?*const fn (*App) void) void {
-    const row = adw.SwitchRow.new();
-    row.as(adw.PreferencesRow).setTitle(title.ptr);
-    row.setActive(@intFromBool(field.*));
-    g.add(row.as(gtk.Widget));
-    const t = ctx.keep(Bound(bool){ .ctx = ctx, .field = field, .after = after }) orelse return;
-    _ = gobject.Object.signals.notify.connect(row, *Bound(bool), &toggled, t, .{ .detail = "active" });
+    _ = addSwitch(ctx, g, title, null, field, after);
 }
 
 /// A switch with a line under its title saying what it does.
 fn noteSwitchRow(ctx: *Ctx, g: *adw.PreferencesGroup, title: [:0]const u8, note: [:0]const u8, field: *bool, after: ?*const fn (*App) void) void {
+    _ = addSwitch(ctx, g, title, note, field, after);
+}
+
+fn addSwitch(ctx: *Ctx, g: *adw.PreferencesGroup, title: [:0]const u8, note: ?[:0]const u8, field: *bool, after: ?*const fn (*App) void) *gtk.Widget {
     const row = adw.SwitchRow.new();
     row.as(adw.PreferencesRow).setTitle(title.ptr);
-    row.as(adw.ActionRow).setSubtitle(note.ptr);
+    if (note) |text| row.as(adw.ActionRow).setSubtitle(text.ptr);
     row.setActive(@intFromBool(field.*));
     g.add(row.as(gtk.Widget));
-    const t = ctx.keep(Bound(bool){ .ctx = ctx, .field = field, .after = after }) orelse return;
-    _ = gobject.Object.signals.notify.connect(row, *Bound(bool), &toggled, t, .{ .detail = "active" });
+    if (ctx.keep(Bound(bool){ .ctx = ctx, .field = field, .after = after })) |t| {
+        _ = gobject.Object.signals.notify.connect(row, *Bound(bool), &toggled, t, .{ .detail = "active" });
+    }
+    return row.as(gtk.Widget);
 }
 
 fn toggled(row: *adw.SwitchRow, _: *gobject.ParamSpec, t: *Bound(bool)) callconv(.c) void {
@@ -1549,6 +1558,8 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     switchRow(ctx, views, "Agent board", &st.agent_board, App.viewsChanged);
     switchRow(ctx, views, "Overview", &st.overview, App.viewsChanged);
     noteSwitchRow(ctx, views, "Group spawned windows", "Windows a pane opens, such as an orchestrator's agents, sit under its window in the sidebar and fold away. Only on this computer's server", &st.group_spawned_windows, App.spawnedWindowsChanged);
+    ctx.collapse_row = addSwitch(ctx, views, "Collapse spawned windows by default", "Start groups collapsed in the sidebar and on the Agent Board. Groups you expand stay open as new windows appear.", &st.collapse_spawned_windows, App.spawnedWindowsChanged);
+    ctx.syncCollapseRow();
     const board_view = group(p, "Agent Board");
     board_view.setDescription("Grouped nests local subagents under their parent. Hidden removes them from both the board and the activity panel.");
     segments(ctx, board_view, "Subagents", settings.Subagents, &st.board_subagents, &.{ "Flat", "Grouped", "Hidden" }, App.agentsFilterChanged);

@@ -141,6 +141,11 @@ when folded. Renux can only group windows whose parent it saw or remembers. **Hi
 keeps known subagents off both the board and the activity panel, as the former **Hide
 spawned agents** switch did. The sidebar's **Group spawned windows** switch is independent.
 
+Under **Developer → Views**, turn on **Collapse spawned windows by default** to start
+groups folded in the sidebar and on the Agent Board. Enable grouping in either view to
+use this option. Each view remembers which groups you expand, even when more windows
+open under the same parent or you restart Renux.
+
 Under **Developer → Agent Board**, **Attention reasons** shows whether an agent reported a
 question, permission request or sign-in prompt to Rex. **Compact cards** keeps messages on
 Attention cards and moves the others to hover. **Hide idle** gives the board's full width

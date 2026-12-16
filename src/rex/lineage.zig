@@ -14,6 +14,7 @@
 //! again while the server keeps the windows.
 const std = @import("std");
 const glib = @import("glib");
+const settings = @import("../settings/settings.zig");
 const view = @import("view.zig");
 
 const gpa = std.heap.c_allocator;
@@ -24,8 +25,10 @@ const Link = struct { parent: []u8, session: []u8 };
 
 /// Each window opened from another, by its id.
 var parents: std.StringHashMapUnmanaged(Link) = .empty;
-/// Windows whose children are folded away, each with its session.
-var folded: std.StringHashMapUnmanaged([]u8) = .empty;
+/// Only manual choices override the default. Opening a group in one view leaves the other alone.
+const Surface = enum { sidebar, board };
+const Folds = struct { session: []u8, sidebar: ?bool = null, board: ?bool = null };
+var folds: std.StringHashMapUnmanaged(Folds) = .empty;
 /// Clients run in a pane: the pane each one was run in, by client id.
 var callers: std.StringHashMapUnmanaged([]u8) = .empty;
 /// Blocks such a client made, waiting for a layout that shows their window: the pane that
@@ -205,11 +208,11 @@ pub fn viewChanged(v: *const view.SessionView) bool {
     for (gone.items) |id| unlink(id);
     changed = changed or gone.items.len > 0;
     gone.clearRetainingCapacity();
-    var fit = folded.iterator();
+    var fit = folds.iterator();
     while (fit.next()) |e| {
-        if (std.mem.eql(u8, e.value_ptr.*, v.session_id) and v.window(e.key_ptr.*) == null) gone.append(gpa, e.key_ptr.*) catch {};
+        if (std.mem.eql(u8, e.value_ptr.session, v.session_id) and v.window(e.key_ptr.*) == null) gone.append(gpa, e.key_ptr.*) catch {};
     }
-    for (gone.items) |id| unfold(id);
+    for (gone.items) |id| forgetFolds(id);
     if (gone.items.len > 0) changed = true;
     if (changed) save();
     return changed;
@@ -225,9 +228,9 @@ pub fn sessionGone(session_id: []const u8) void {
     for (gone.items) |id| unlink(id);
     const links = gone.items.len;
     gone.clearRetainingCapacity();
-    var fit = folded.iterator();
-    while (fit.next()) |e| if (std.mem.eql(u8, e.value_ptr.*, session_id)) gone.append(gpa, e.key_ptr.*) catch {};
-    for (gone.items) |id| unfold(id);
+    var fit = folds.iterator();
+    while (fit.next()) |e| if (std.mem.eql(u8, e.value_ptr.session, session_id)) gone.append(gpa, e.key_ptr.*) catch {};
+    for (gone.items) |id| forgetFolds(id);
     if (links + gone.items.len > 0) save();
 }
 
@@ -269,30 +272,34 @@ pub fn descendsFrom(v: *const view.SessionView, id: []const u8, ancestor: []cons
     return false;
 }
 
-pub fn isFolded(window_id: []const u8) bool {
+pub fn isFolded(window_id: []const u8, surface: Surface) bool {
     load();
-    return folded.contains(window_id);
+    const default = settings.current.collapse_spawned_windows;
+    const f = folds.get(window_id) orelse return default;
+    return (if (surface == .sidebar) f.sidebar else f.board) orelse default;
 }
 
 /// Folds a window's children away under it, or brings them back.
-pub fn setFolded(window_id: []const u8, session_id: []const u8, fold: bool) void {
+pub fn setFolded(window_id: []const u8, session_id: []const u8, surface: Surface, fold: bool) void {
     load();
-    if (!fold) {
-        if (folded.contains(window_id)) {
-            unfold(window_id);
-            save();
-        }
-        return;
-    }
-    if (folded.contains(window_id)) return;
-    const key = gpa.dupe(u8, window_id) catch return;
-    const value = gpa.dupe(u8, session_id) catch return gpa.free(key);
-    folded.put(gpa, key, value) catch {
-        gpa.free(key);
-        gpa.free(value);
-        return;
-    };
+    const f = foldEntry(window_id, session_id) orelse return;
+    if (surface == .sidebar) f.sidebar = fold else f.board = fold;
     save();
+}
+
+fn foldEntry(window_id: []const u8, session_id: []const u8) ?*Folds {
+    if (folds.getPtr(window_id)) |f| return f;
+    const key = gpa.dupe(u8, window_id) catch return null;
+    const session = gpa.dupe(u8, session_id) catch {
+        gpa.free(key);
+        return null;
+    };
+    folds.put(gpa, key, .{ .session = session }) catch {
+        gpa.free(key);
+        gpa.free(session);
+        return null;
+    };
+    return folds.getPtr(key);
 }
 
 fn link(child: []const u8, parent: []const u8, session: []const u8) bool {
@@ -323,10 +330,10 @@ fn unlink(child: []const u8) void {
     }
 }
 
-fn unfold(window_id: []const u8) void {
-    if (folded.fetchRemove(window_id)) |e| {
+fn forgetFolds(window_id: []const u8) void {
+    if (folds.fetchRemove(window_id)) |e| {
         gpa.free(e.key);
-        gpa.free(e.value);
+        gpa.free(e.value.session);
     }
 }
 
@@ -343,8 +350,8 @@ fn envValue(environ: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
-// The file: a line for each link, `p CHILD PARENT SESSION`, and for each folded window,
-// `f WINDOW SESSION`. Ids never hold spaces.
+// `p CHILD PARENT SESSION` links windows. `f WINDOW SESSION` and `e WINDOW SESSION` mean
+// folded and expanded in the sidebar; `bf` and `be` do the same for the board.
 
 /// Tests keep the file here instead of in the person's own state folder.
 pub var test_dir: ?[]const u8 = null;
@@ -376,19 +383,14 @@ fn parse(text: []const u8) void {
             const parent = words.next() orelse continue;
             const session = words.next() orelse continue;
             if (!parents.contains(child)) _ = link(child, parent, session);
-        } else if (std.mem.eql(u8, kind, "f")) {
+        } else {
+            const board = kind[0] == 'b';
+            const state = if (board) kind[1..] else kind;
+            if (!std.mem.eql(u8, state, "f") and !std.mem.eql(u8, state, "e")) continue;
             const window = words.next() orelse continue;
             const session = words.next() orelse continue;
-            if (folded.contains(window)) continue;
-            const key = gpa.dupe(u8, window) catch continue;
-            const value = gpa.dupe(u8, session) catch {
-                gpa.free(key);
-                continue;
-            };
-            folded.put(gpa, key, value) catch {
-                gpa.free(key);
-                gpa.free(value);
-            };
+            const f = foldEntry(window, session) orelse continue;
+            if (board) f.board = state[0] == 'f' else f.sidebar = state[0] == 'f';
         }
     }
 }
@@ -396,8 +398,12 @@ fn parse(text: []const u8) void {
 fn format(out: *std.ArrayList(u8)) !void {
     var it = parents.iterator();
     while (it.next()) |e| try out.print(gpa, "p {s} {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.parent, e.value_ptr.session });
-    var fit = folded.iterator();
-    while (fit.next()) |e| try out.print(gpa, "f {s} {s}\n", .{ e.key_ptr.*, e.value_ptr.* });
+    var fit = folds.iterator();
+    while (fit.next()) |e| {
+        const f = e.value_ptr;
+        if (f.sidebar) |fold| try out.print(gpa, "{s} {s} {s}\n", .{ if (fold) "f" else "e", e.key_ptr.*, f.session });
+        if (f.board) |fold| try out.print(gpa, "b{s} {s} {s}\n", .{ if (fold) "f" else "e", e.key_ptr.*, f.session });
+    }
 }
 
 fn save() void {
@@ -421,12 +427,12 @@ fn reset() void {
         gpa.free(e.value_ptr.session);
     }
     parents.clearRetainingCapacity();
-    var fit = folded.iterator();
+    var fit = folds.iterator();
     while (fit.next()) |e| {
         gpa.free(e.key_ptr.*);
-        gpa.free(e.value_ptr.*);
+        gpa.free(e.value_ptr.session);
     }
-    folded.clearRetainingCapacity();
+    folds.clearRetainingCapacity();
     var cit = callers.iterator();
     while (cit.next()) |e| {
         gpa.free(e.key_ptr.*);
@@ -465,19 +471,34 @@ test "a block made by a pane's client links its window to the pane's window" {
     try std.testing.expectEqual(@as(usize, 1), made.count());
 }
 
-test "links and folds survive a save and a load" {
+test "manual folds override the default independently across new children and reloads" {
     reset();
     defer reset();
     loaded = true;
-    _ = link("window:b", "window:a", "session:1");
-    const key = try gpa.dupe(u8, "window:a");
-    try folded.put(gpa, key, try gpa.dupe(u8, "session:1"));
-    var out: std.ArrayList(u8) = .empty;
-    defer out.deinit(gpa);
-    try format(&out);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(dir);
+    test_dir = dir;
+    defer test_dir = null;
+    const saved = settings.current;
+    defer settings.current = saved;
+    settings.current.collapse_spawned_windows = false;
+    parse("p window:b window:a session:1\nf window:b session:1\n");
+    try std.testing.expect(!isFolded("window:a", .sidebar));
+    try std.testing.expect(isFolded("window:b", .sidebar));
+    settings.current.collapse_spawned_windows = true;
+    try std.testing.expect(isFolded("window:a", .sidebar) and isFolded("window:a", .board));
+    setFolded("window:a", "session:1", .sidebar, false);
+    try std.testing.expect(link("window:c", "window:a", "session:1"));
+    try std.testing.expect(!isFolded("window:a", .sidebar));
+    setFolded("window:b", "session:1", .board, false);
     reset();
-    parse(out.items);
+    loaded = false;
     try std.testing.expectEqualStrings("window:a", parentOf("window:b").?);
-    try std.testing.expect(isFolded("window:a"));
+    try std.testing.expect(!isFolded("window:a", .sidebar) and isFolded("window:a", .board));
+    try std.testing.expect(isFolded("window:b", .sidebar) and !isFolded("window:b", .board));
     try std.testing.expect(parentOf("window:a") == null);
+    sessionGone("session:1");
+    try std.testing.expect(folds.count() == 0 and parents.count() == 0);
 }

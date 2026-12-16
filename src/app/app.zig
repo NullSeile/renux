@@ -2196,7 +2196,7 @@ pub const App = struct {
             }
             if (a.agents_only and !hasAgent(h.server, w)) continue;
             const kids = if (grouped) descendants(v, w.id) else 0;
-            const folded = kids > 0 and lineage.isFolded(w.id);
+            const folded = kids > 0 and lineage.isFolded(w.id, .sidebar);
             const key = hashParts(&.{ "window", h.page, session.id, w.id, std.mem.asBytes(&depth), std.mem.asBytes(&kids), std.mem.asBytes(&folded) });
             var want: RowPlan = .{
                 .kind = .window,
@@ -3645,7 +3645,7 @@ pub const App = struct {
         for (a.picked.items) |p| {
             const h = a.liveHost(p.host) orelse continue;
             addTarget(out, p);
-            if (!settings.current.group_spawned_windows or !lineage.isFolded(p.window_id)) continue;
+            if (!settings.current.group_spawned_windows or !lineage.isFolded(p.window_id, .sidebar)) continue;
             const v = h.server.sessionView(p.session_id) orelse continue;
             for (v.windows) |w| if (lineage.descendsFrom(v, w.id, p.window_id)) {
                 addTarget(out, .{ .host = p.host, .session_id = p.session_id, .window_id = @constCast(w.id) });
@@ -5337,7 +5337,7 @@ pub const App = struct {
         return switch (kind) {
             .host => a.folded_hosts.contains(id),
             .session => a.collapsed.contains(id),
-            .window => lineage.isFolded(windowPart(id)),
+            .window => lineage.isFolded(windowPart(id), .sidebar),
         };
     }
 
@@ -5347,7 +5347,7 @@ pub const App = struct {
             .session => a.setCollapsed(id, fold),
             .window => {
                 const space = std.mem.lastIndexOfScalar(u8, id, ' ') orelse return;
-                lineage.setFolded(id[space + 1 ..], id[0..space], fold);
+                lineage.setFolded(id[space + 1 ..], id[0..space], .sidebar, fold);
             },
         }
     }
@@ -5492,6 +5492,7 @@ pub const App = struct {
     pub fn spawnedWindowsChanged(a: *App) void {
         Server.updateSpawnTracking();
         a.rebuildSidebar();
+        a.board.changed();
     }
 
     pub fn agentsFilterChanged(a: *App) void {
