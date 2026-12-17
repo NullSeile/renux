@@ -771,7 +771,6 @@ pub const App = struct {
         // hidden, the top-left pane's title makes room for the corner.
         a.corner = corner.as(gtk.Widget);
         a.stack = gtk.Stack.new();
-        a.stack.setTransitionType(.crossfade);
         a.stack.as(gtk.Widget).addCssClass("panes");
         a.stack.as(gtk.Widget).setVexpand(1);
         a.status = adw.StatusPage.new();
@@ -1805,7 +1804,12 @@ pub const App = struct {
         const s = a.server orelse return;
         switch (s.state) {
             .online => {
-                if (a.current) |h| a.stack.setVisibleChildName(h.page.ptr);
+                if (a.current) |h| {
+                    // Show the first connected workspace without fading in from a blank
+                    // status page. Keep crossfades for subsequent host changes.
+                    a.stack.setVisibleChildName(h.page.ptr);
+                    a.stack.setTransitionType(.crossfade);
+                }
                 if (!a.was_online) if (a.workspace) |w| w.resendSizes();
                 a.was_online = true;
             },
@@ -2635,7 +2639,9 @@ pub const App = struct {
                 if (want.collapsed) fold.as(gtk.Widget).addCssClass("folded");
                 fold.as(gtk.Widget).setVisible(@intFromBool(!above));
                 tools.append(fold.as(gtk.Widget));
-                const session_more = menuButton(sessionMenu(session.id), "Session");
+                const model = sessionMenu(session.id);
+                defer model.unref();
+                const session_more = menuButton(model, "Session");
                 session_more.as(gtk.Widget).addCssClass("session-tool");
                 head.append(session_more.as(gtk.Widget));
                 const head_row = gtk.ListBoxRow.new();
@@ -2718,7 +2724,9 @@ pub const App = struct {
                     if (want.collapsed) fold.as(gtk.Widget).addCssClass("folded");
                     line.append(fold.as(gtk.Widget));
                 }
-                const more = menuButton(windowMenu(session.id, w.id), "Window");
+                const model = windowMenu(session.id, w.id);
+                defer model.unref();
+                const more = menuButton(model, "Window");
                 more.as(gtk.Widget).addCssClass("row-more");
                 // Its hover highlight keeps clear of the row's own edge, above, below and beside.
                 more.as(gtk.Widget).setValign(.center);
@@ -2740,12 +2748,14 @@ pub const App = struct {
         const all = gio.MenuItem.new(if (a.filter == null) "All hosts  ✓" else "All hosts", null);
         all.setActionAndTargetValue("app.filter", glib.Variant.newString(""));
         a.filter_menu.appendItem(all);
+        all.unref();
         for (a.hosts.items) |h| {
             var buf: [160]u8 = undefined;
             const text = std.fmt.bufPrintSentinel(&buf, "{s}{s}", .{ h.label, if (a.filter == h) "  ✓" else "" }, 0) catch continue;
             const item = gio.MenuItem.new(text.ptr, null);
             item.setActionAndTargetValue("app.filter", glib.Variant.newString(h.page.ptr));
             a.filter_menu.appendItem(item);
+            item.unref();
         }
         // Always just the icon: lit while the sidebar is narrowed to a host, whose name the
         // tooltip gives, and plain otherwise.
@@ -5979,6 +5989,7 @@ fn windowMenu(session_id: []const u8, window_id: []const u8) *gio.MenuModel {
         const item = gio.MenuItem.new(e[0], null);
         item.setActionAndTargetValue(e[1], glib.Variant.newString(target.ptr));
         menu.appendItem(item);
+        item.unref();
     }
     return menu.as(gio.MenuModel);
 }
@@ -5991,6 +6002,7 @@ fn sessionMenu(session_id: []const u8) *gio.MenuModel {
         const item = gio.MenuItem.new(e[0], null);
         item.setActionAndTargetValue(e[1], glib.Variant.newString(z.ptr));
         menu.appendItem(item);
+        item.unref();
     }
     return menu.as(gio.MenuModel);
 }

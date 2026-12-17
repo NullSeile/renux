@@ -557,6 +557,24 @@ pub const Term = struct {
         return n;
     }
 
+    /// Mouse routing and the multi-line paste warning must not wait for a paint.
+    pub fn readModes(self: *Term) void {
+        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &self.frame.mouse);
+        var screen: c.GhosttyTerminalScreen = c.GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
+        self.frame.alt_screen = screen != c.GHOSTTY_TERMINAL_SCREEN_PRIMARY;
+        var bracket: c.GhosttyTerminalModeConfig = std.mem.zeroes(c.GhosttyTerminalModeConfig);
+        bracket.mode = c.GHOSTTY_MODE_BRACKETED_PASTE;
+        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_MODE, &bracket);
+        self.frame.bracketed_paste = bracket.value;
+    }
+
+    /// Restore the whole grid next time, including cells a drawing effect temporarily erased.
+    pub fn invalidateFrame(self: *Term) void {
+        const full: c.GhosttyRenderStateDirty = c.GHOSTTY_RENDER_STATE_DIRTY_FULL;
+        _ = c.ghostty_render_state_set(self.rs, c.GHOSTTY_RENDER_STATE_OPTION_DIRTY, &full);
+    }
+
     /// Copies the screen into `frame`. False when nothing changed since last time.
     pub fn render(self: *Term, force: bool) bool {
         if (!self.holding() and c.ghostty_render_state_update(self.rs, self.term) != c.GHOSTTY_SUCCESS) return false;
@@ -570,6 +588,12 @@ pub const Term = struct {
         var rows: u16 = 0;
         _ = c.ghostty_render_state_get(self.rs, c.GHOSTTY_RENDER_STATE_DATA_COLS, &cols);
         _ = c.ghostty_render_state_get(self.rs, c.GHOSTTY_RENDER_STATE_DATA_ROWS, &rows);
+        // Keep the last complete frame if either allocation fails on resize.
+        const count = @as(usize, cols) * rows;
+        f.cells.ensureTotalCapacity(gpa, count) catch return false;
+        f.wraps.ensureTotalCapacity(gpa, rows) catch return false;
+        f.cells.items.len = count;
+        f.wraps.items.len = rows;
         f.cols = cols;
         f.rows = rows;
 
@@ -594,27 +618,22 @@ pub const Term = struct {
         f.scroll_offset = sb.offset;
         f.scroll_len = sb.len;
 
-        var mouse = false;
-        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_MOUSE_TRACKING, &mouse);
-        f.mouse = mouse;
-        var screen: c.GhosttyTerminalScreen = c.GHOSTTY_TERMINAL_SCREEN_PRIMARY;
-        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &screen);
-        f.alt_screen = screen != c.GHOSTTY_TERMINAL_SCREEN_PRIMARY;
-        var bracket: c.GhosttyTerminalModeConfig = std.mem.zeroes(c.GhosttyTerminalModeConfig);
-        bracket.mode = c.GHOSTTY_MODE_BRACKETED_PASTE;
-        _ = c.ghostty_terminal_get(self.term, c.GHOSTTY_TERMINAL_DATA_MODE, &bracket);
-        f.bracketed_paste = bracket.value;
+        self.readModes();
 
-        const count = @as(usize, cols) * rows;
-        f.cells.resize(gpa, count) catch return false;
-        @memset(f.cells.items, .{});
-        f.extras.clearRetainingCapacity();
-        f.wraps.resize(gpa, rows) catch return false;
-        @memset(f.wraps.items, false);
+        // Clean rows still point into extras. Reclaim old graphemes on a full redraw or
+        // once partial edits have left more than a screenful of codepoints there.
+        if (dirty == c.GHOSTTY_RENDER_STATE_DIRTY_PARTIAL and f.extras.items.len > count) {
+            self.invalidateFrame();
+            dirty = c.GHOSTTY_RENDER_STATE_DIRTY_FULL;
+        }
+        if (dirty == c.GHOSTTY_RENDER_STATE_DIRTY_FULL) f.extras.clearRetainingCapacity();
 
         _ = c.ghostty_render_state_get(self.rs, c.GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, @ptrCast(&self.rows));
-        var y: usize = 0;
-        while (y < rows and c.ghostty_render_state_row_iterator_next(self.rows)) : (y += 1) {
+        var row: u16 = 0;
+        while (c.ghostty_render_state_row_iterator_next_dirty(self.rows, &row)) {
+            const y: usize = row;
+            @memset(f.cells.items[y * cols ..][0..cols], .{});
+            f.wraps.items[y] = false;
             var sel: c.GhosttyRenderStateRowSelection = std.mem.zeroes(c.GhosttyRenderStateRowSelection);
             sel.size = @sizeOf(c.GhosttyRenderStateRowSelection);
             const has_sel = c.ghostty_render_state_row_get(self.rows, c.GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &sel) == c.GHOSTTY_SUCCESS;
@@ -636,8 +655,9 @@ pub const Term = struct {
                     out.cp = buf[0];
                     if (glen > 1) {
                         out.extra = @intCast(f.extras.items.len);
-                        out.extra_len = @intCast(glen);
-                        f.extras.appendSlice(gpa, buf[0..glen]) catch {};
+                        if (f.extras.appendSlice(gpa, buf[0..glen])) |_| {
+                            out.extra_len = @intCast(glen);
+                        } else |_| {}
                     }
                 }
                 var col: c.GhosttyColorRgb = undefined;
@@ -765,6 +785,55 @@ test "a terminal takes output and renders it" {
     try std.testing.expectEqual(@as(u16, 20), t.frame.cols);
     try std.testing.expectEqual(@as(u32, 'h'), t.frame.cell(0, 0).cp);
     try std.testing.expect(t.frame.cell(3, 0).flags.bold);
+}
+
+test "one changed row keeps other graphemes, clears old styles and restores lifted cells" {
+    const t = Term.create(12, 3) orelse return error.NoTerminal;
+    defer t.destroy();
+    t.write("e\xcc\x81\r\n\x1b[1m界\x1b[0m");
+    try std.testing.expect(t.render(true));
+    const f = &t.frame;
+    try std.testing.expect(f.cell(0, 1).flags.bold);
+    try std.testing.expect(f.cell(1, 1).flags.spacer);
+    for (0..100) |i| {
+        t.write("\r\x1b[2Kx\xcc\x81");
+        try std.testing.expect(t.render(true));
+        if (i == 1) try std.testing.expect(f.extras.items.len > 4); // Not rebuilt every frame.
+        try std.testing.expectEqualSlices(u32, &.{ 'e', 0x301 }, f.grapheme(f.cell(0, 0)));
+        try std.testing.expectEqualSlices(u32, &.{ 'x', 0x301 }, f.grapheme(f.cell(0, 1)));
+        try std.testing.expect(!f.cell(0, 1).flags.bold and !f.cell(1, 1).flags.spacer);
+    }
+    try std.testing.expect(f.extras.items.len <= 40);
+    f.cells.items[0] = .{};
+    t.invalidateFrame();
+    try std.testing.expect(t.render(true));
+    try std.testing.expectEqualSlices(u32, &.{ 'e', 0x301 }, f.grapheme(f.cell(0, 0)));
+}
+
+test "selection, cursor and synchronized output survive incremental updates" {
+    const t = Term.create(12, 3) orelse return error.NoTerminal;
+    defer t.destroy();
+    t.honor_hold = true;
+    t.write("first\r\nsecond");
+    try std.testing.expect(t.render(true));
+    t.selectRange(0, 0, 2, 0);
+    try std.testing.expect(t.render(true));
+    try std.testing.expect(t.frame.cell(1, 0).flags.selected);
+    t.clearSelection();
+    t.write("\x1b[?25l\x1b[?2004h");
+    try std.testing.expect(t.render(true));
+    try std.testing.expect(!t.frame.cell(1, 0).flags.selected);
+    try std.testing.expect(!t.frame.cursor_visible and t.frame.bracketed_paste);
+    t.write("\x1b[?2004l\x1b[?1000h");
+    t.readModes(); // Another pane may be typing, so no paint yet.
+    try std.testing.expect(!t.frame.bracketed_paste and t.frame.mouse);
+    t.write("\r\nA\x1b[?2026hB");
+    try std.testing.expect(t.render(true));
+    try std.testing.expectEqual(@as(u32, 'A'), t.frame.cell(0, 2).cp);
+    try std.testing.expectEqual(@as(u32, 0), t.frame.cell(1, 2).cp);
+    t.write("\x1b[?2026l");
+    try std.testing.expect(t.render(true));
+    try std.testing.expectEqual(@as(u32, 'B'), t.frame.cell(1, 2).cp);
 }
 
 test "a frame says which rows wrapped onto the next" {

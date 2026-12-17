@@ -17,6 +17,7 @@ pub fn build(b: *std.Build) void {
     const options = b.addOptions();
     options.addOption([]const u8, "version", @import("build.zig.zon").version);
     options.addOption(bool, "dev", dev);
+    options.addOption([]const u8, "cursor_smear", @embedFile("data/shaders/cursor-smear.glsl"));
     mod.addOptions("build_options", options);
 
     const gobject = b.dependency("gobject", .{ .target = target, .optimize = optimize });

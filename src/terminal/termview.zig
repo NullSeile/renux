@@ -291,6 +291,20 @@ pub var pad_y: f64 = 8;
 /// The theme's own background, for padding drawn in the theme's color.
 pub var theme_bg: u32 = 0;
 const size_debounce_ms = 200;
+
+// An isolated resize can settle quickly. Keep coalescing a drag even when the
+// first timeout has fired: the divider may cross a cell only every few frames.
+fn sizeDelay(last_us: i64, now_us: i64) c_uint {
+    return if (now_us - last_us >= size_debounce_ms * std.time.us_per_ms) 64 else size_debounce_ms;
+}
+
+test "slow resizes stay coalesced after the first timeout" {
+    try std.testing.expectEqual(64, sizeDelay(0, 1_000_000));
+    try std.testing.expectEqual(200, sizeDelay(1_000_000, 1_095_000));
+    try std.testing.expectEqual(200, sizeDelay(1_095_000, 1_190_000));
+    try std.testing.expectEqual(64, sizeDelay(1_190_000, 1_500_000));
+}
+
 const glide_armed_us = 400_000;
 const glide_unanswered_us = 250_000;
 const glide_fingers_gone_us = 300_000;
@@ -431,6 +445,7 @@ const Canvas = extern struct {
         defer if (v.shader_view) |sv| sv.as(gtk.Widget).queueDraw();
         // The window's cursor layer follows the cursor this drew, if this pane has it.
         defer if (on_drawn) |f| f(v);
+        v.forgetPendingDraw();
         snapshotTermImpl(v, sn);
     }
 
@@ -594,7 +609,9 @@ const ShaderView = extern struct {
         _ = shader.drawOutput(&v.shader_pane, &look, focused, sn);
         // A shader that moves with time draws the pane with the keyboard again every frame, as
         // Ghostty does; the others keep their last frame until the pane changes.
-        if (focused and v.shader_tick == 0 and shader.paneWantsFrames(&v.shader_pane)) v.shader_tick = self.as(gtk.Widget).addTickCallback(&shaderTick, v, null);
+        if (focused and v.shader_tick == 0 and (v.shader_pane.smear_drawn or shader.paneWantsFrames(&v.shader_pane))) {
+            v.shader_tick = self.as(gtk.Widget).addTickCallback(&shaderTick, v, null);
+        }
     }
 
     fn shaderTick(widget: *gtk.Widget, _: *gdk.FrameClock, data: ?*anyopaque) callconv(.c) c_int {
@@ -745,6 +762,27 @@ pub fn blinkReset() void {
     blink_on = true;
 }
 
+// The panes share a frame clock. While typing, show other panes' output with the
+// next echo when possible, rather than starting a frame just before it arrives.
+const typing_gap_us = 100 * std.time.us_per_ms;
+var last_press: i64 = 0;
+var typing_until: i64 = 0;
+var waiting_panes: std.ArrayList(*TermView) = .empty;
+var waiting_timer: c_uint = 0;
+
+fn flushPendingDraws() void {
+    if (waiting_timer == 0) return;
+    _ = glib.Source.remove(waiting_timer);
+    _ = paintWaiting(null);
+}
+
+fn paintWaiting(_: ?*anyopaque) callconv(.c) c_int {
+    waiting_timer = 0;
+    for (waiting_panes.items) |pane| pane.widget().queueDraw();
+    waiting_panes.clearRetainingCapacity();
+    return 0;
+}
+
 pub const TermView = struct {
     canvas: *Canvas,
     /// Row drawings by position in the view; the last slot is the partly shown row above it.
@@ -777,6 +815,7 @@ pub const TermView = struct {
     sent_cols: u16 = 0,
     sent_rows: u16 = 0,
     size_timer: c_uint = 0,
+    last_size_us: i64 = 0,
     frozen: bool = false,
     flash_timer: c_uint = 0,
     drag_idle: c_uint = 0,
@@ -1022,8 +1061,26 @@ pub const TermView = struct {
     fn changed(ctx: *anyopaque) void {
         const v: *TermView = @ptrCast(@alignCast(ctx));
         if (perf_log and key_at != 0 and echo_at == 0) echo_at = glib.getMonotonicTime();
-        if (v.copy_mode == null) v.widget().queueDraw();
+        if (v.copy_mode == null) v.queueOutput();
         v.updateTitle();
+    }
+
+    fn queueOutput(v: *TermView) void {
+        const w = v.widget();
+        if (v.active_pane or w.hasFocus() != 0 or glib.getMonotonicTime() >= typing_until) {
+            flushPendingDraws();
+            return w.queueDraw();
+        }
+        // Only delay drawing, never input modes or VT processing. If the next key has
+        // no echo (e.g. a password prompt), flush after at most one fast typing interval.
+        if (v.term()) |t| t.readModes();
+        if (std.mem.indexOfScalar(*TermView, waiting_panes.items, v) != null) return;
+        waiting_panes.append(gpa, v) catch return w.queueDraw();
+        if (waiting_timer == 0) waiting_timer = glib.timeoutAdd(80, &paintWaiting, null);
+    }
+
+    fn forgetPendingDraw(v: *TermView) void {
+        if (std.mem.indexOfScalar(*TermView, waiting_panes.items, v)) |i| _ = waiting_panes.swapRemove(i);
     }
 
     pub fn setTitleLabel(v: *TermView, label: *gtk.Label) void {
@@ -1120,6 +1177,7 @@ pub const TermView = struct {
         v.title_label = null;
         v.canvas.view = null;
         if (blink_view == v) blink_view = null;
+        v.forgetPendingDraw();
         if (v.own_font) |*f| f.deinit();
         if (v.preedit) |p| gpa.free(p);
         v.dropRows();
@@ -1210,9 +1268,10 @@ pub const TermView = struct {
         if (cols == v.want_cols and rows == v.want_rows) return;
         v.want_cols = cols;
         v.want_rows = rows;
-        // Layout changes report many sizes in a row; only the last one matters.
+        const now = glib.getMonotonicTime();
         if (v.size_timer != 0) _ = glib.Source.remove(v.size_timer);
-        v.size_timer = glib.timeoutAdd(size_debounce_ms, &applySize, v);
+        v.size_timer = glib.timeoutAdd(sizeDelay(v.last_size_us, now), &applySize, v);
+        v.last_size_us = now;
     }
 
     /// Tells the server a new pane's size straight away, from the room its card will have
@@ -1226,6 +1285,9 @@ pub const TermView = struct {
         v.want_cols = @intFromFloat(@min(fit_cols, 65535));
         v.want_rows = @intFromFloat(@min(fit_rows, 65535));
         v.sendSize();
+        // A new pane starts smaller and springs into place. Don't send the shell
+        // those intermediate sizes right after we gave it its final dimensions.
+        v.last_size_us = glib.getMonotonicTime();
     }
 
     fn applySize(data: ?*anyopaque) callconv(.c) c_int {
@@ -1273,6 +1335,9 @@ pub const TermView = struct {
     /// Sends a key press to the program, remembering which key on the keyboard it came from
     /// (0 when unknown). A key already held is sent as a repeat.
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
+        const now = glib.getMonotonicTime();
+        if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
+        last_press = now;
         var out = key;
         if (keycode != 0) {
             if (v.heldIndex(keycode)) |i| {
@@ -2840,6 +2905,9 @@ pub const TermView = struct {
     }
 
     fn onFocusIn(_: *gtk.EventControllerFocus, v: *TermView) callconv(.c) void {
+        last_press = 0;
+        typing_until = 0;
+        flushPendingDraws();
         // The pane is being looked at, by a click, a key, its tab being picked or the window
         // coming to the front: whatever finished or rang in it has been seen.
         v.server.clearAttention(v.block_id);
@@ -3788,6 +3856,7 @@ fn renderFrame(v: *TermView, t: *term_mod.Term) void {
     // the picture, and not jumping about under or beside the text while it moves.
     if (v.copy_spans.items.len > 0) t.frame.cursor_visible = false;
     if (v.copy_node == null) return;
+    t.invalidateFrame();
     const f = &t.frame;
     for (v.copy_spans.items) |s| {
         if (s.row >= f.rows) continue;
@@ -4081,14 +4150,26 @@ fn cellColors(f: *const term_mod.Frame, cl: term_mod.Cell) Colors {
     return .{ .fg = fg, .bg = bg };
 }
 
+fn linearChannel(v: u8) f64 {
+    const x = @as(f64, @floatFromInt(v)) / 255;
+    return if (x <= 0.03928) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4);
+}
+
+// Contrast checks visit every character of a run, but a channel has only 256 values.
+const linear_channels: [256]f64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var values: [256]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = linearChannel(@intCast(i));
+    break :blk values;
+};
+
 fn luminance(c: u32) f64 {
-    const lin = struct {
-        fn f(v: u32) f64 {
-            const x = @as(f64, @floatFromInt(v & 0xff)) / 255;
-            return if (x <= 0.03928) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4);
-        }
-    }.f;
-    return 0.2126 * lin(c >> 16) + 0.7152 * lin(c >> 8) + 0.0722 * lin(c);
+    const lin = &linear_channels;
+    return 0.2126 * lin[(c >> 16) & 255] + 0.7152 * lin[(c >> 8) & 255] + 0.0722 * lin[c & 255];
+}
+
+test "channel lookup preserves the contrast calculation" {
+    for (linear_channels, 0..) |value, i| try std.testing.expectEqual(linearChannel(@intCast(i)), value);
 }
 
 /// Text colors too close to their background move toward black or white until they read.

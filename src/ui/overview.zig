@@ -3,11 +3,10 @@
 //! tab zooms into it.
 //!
 //! Each tab in the grid is a workspace of its own, a preview, which shows that tab's panes
-//! live. Previews are costly to make and to draw for the first time, so none of that happens
-//! while anything moves: the zoom out moves one picture, of the tab that was on screen, to
-//! its place among the others, which show the pictures taken of them the last time the
-//! overview was open, or plain cards. Once the grid is still the previews are made, one a
-//! frame, and take over from the pictures. The zoom in moves pictures too: text drawn at a
+//! live. During the zoom the tabs are pictures from the last time the overview was open,
+//! or plain cards. Once the grid is close enough to click, we prepare previews one per
+//! frame. They take over from the pictures only when the grid is still, so text is drawn
+//! at its final size. The zoom in moves pictures too: text drawn at a
 //! new size every frame has every glyph made again each time, which is slow.
 //!
 //! The zoom runs on a spring, so it settles a touch past the grid and comes back, and a key
@@ -1067,13 +1066,20 @@ pub const Overview = struct {
     }
 
     /// Moves everything that is moving on by `dt` seconds: the ring, the previews fading in,
-    /// the tabs gliding, the zoom, and after it the making of the previews. False once there
+    /// the tabs gliding, the zoom and the making of the previews. False once there
     /// is nothing left to do.
     fn advance(o: *Overview, dt: f64) bool {
         var busy = o.moveRing(dt);
-        // A preview that has its place fades in over what stood for it.
-        if (!o.animating and !o.gliding) for (o.tiles.items) |*t| {
+        // Spread expensive first draws over several frames, even when many previews
+        // were prepared during the zoom. The focused tab always gets the first frame.
+        var starts: usize = 2;
+        if (!o.animating and !o.gliding) for (o.tiles.items, 0..) |*t, i| {
             if (!t.placed or t.live >= 1) continue;
+            if (t.live == 0) {
+                const reserve: usize = @intFromBool(i < o.focus and o.focus < o.tiles.items.len and o.tiles.items[o.focus].live == 0);
+                if (starts <= reserve) continue;
+                starts -= 1;
+            }
             // Over a picture of itself a preview has nothing to fade in from, and takes over
             // at once; drawing both for a fifth of a second would be work nobody sees.
             t.live = if (t.picture != null or t.sharp != null) 1 else @min(1, t.live + dt * 1000 / fade_ms);
@@ -1107,7 +1113,12 @@ pub const Overview = struct {
             o.widget().queueDraw();
             // Into a tab it stops as it arrives; out at the grid it stops once it has settled.
             const there = if (o.to == 0) o.zoom <= 0 else @abs(o.zoom - o.to) < 0.0015 and @abs(o.vel) < 0.02;
-            if (!there) return true;
+            if (!there) {
+                // Once clicks count, prepare one workspace per frame while the spring
+                // settles. Still show only the pictures until the grid stops moving.
+                if (o.atGrid()) _ = o.preparePreview();
+                return true;
+            }
             o.zoom = o.to;
             o.vel = 0;
             o.animating = false;
@@ -1119,7 +1130,21 @@ pub const Overview = struct {
             }
             return true;
         }
-        // The grid is still: the previews are made, one a frame, the focus tab's first.
+        if (o.preparePreview()) return true;
+        // A preview that has faded in is what is drawn from then on; the sharp picture the
+        // zoom out left in its place has done its work.
+        var waiting = false;
+        for (o.tiles.items) |*t| {
+            if (!t.placed or t.live < 1) waiting = true else if (t.sharp) |p| {
+                p.unref();
+                t.sharp = null;
+            }
+        }
+        return waiting or busy;
+    }
+
+    /// Prepare at most one preview per frame, the focused tab first.
+    fn preparePreview(o: *Overview) bool {
         const order = [_]?usize{ if (o.focus < o.tiles.items.len) o.focus else null, null };
         for (order) |first| {
             if (first) |i| {
@@ -1132,16 +1157,7 @@ pub const Overview = struct {
                 return true;
             };
         }
-        // A preview that has faded in is what is drawn from then on; the sharp picture the
-        // zoom out left in its place has done its work.
-        var waiting = false;
-        for (o.tiles.items) |*t| {
-            if (!t.placed or t.live < 1) waiting = true else if (t.sharp) |p| {
-                p.unref();
-                t.sharp = null;
-            }
-        }
-        return waiting or busy;
+        return false;
     }
 
     /// Moves the ring a step toward the tab it is on. False once it is there and still.
@@ -1408,7 +1424,7 @@ pub const Overview = struct {
             // At rest a tab is its live preview, once there is one, faded in over the plain
             // card that stood for it. While the zoom runs, and until then, it is a picture,
             // or failing that the card.
-            const root = if (!o.animating and !o.gliding and t.placed) t.root else null;
+            const root = if (!o.animating and !o.gliding and t.placed and t.live > 0) t.root else null;
             if (root) |live| {
                 if (t.live >= 1) {
                     w.snapshotChild(live, sn);

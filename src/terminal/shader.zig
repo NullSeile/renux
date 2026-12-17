@@ -58,6 +58,7 @@ pub const Program = struct {
     uses_time: bool = false,
     /// Its time is only measured from the cursor's last move or from focus coming, so it settles.
     follows_changes: bool = false,
+    smear: ?Smear = null,
 
     pub fn setting(prog: *const Program) []const u8 {
         return switch (prog.kind) {
@@ -102,6 +103,7 @@ pub const Program = struct {
         if (hash == prog.hash) return prog.id != 0;
         prog.hash = hash;
         prog.unloadProgram();
+        prog.smear = if (prog.kind == .cursor and std.mem.eql(u8, s, "cursor-smear")) Smear.fromSource(raw, source) else null;
         prog.build(source);
         return prog.id != 0;
     }
@@ -121,6 +123,7 @@ pub const Program = struct {
     /// asking for frames once that has passed rather than drawing the same picture again.
     pub fn wantsFrames(prog: *const Program, p: *const Pane) bool {
         if (!prog.animated()) return false;
+        if (prog.smear) |smear| return p.smear_drawn and clock() - p.cursor_changed_at < smear.duration;
         if (!prog.follows_changes) return true;
         return clock() - @max(p.cursor_changed_at, p.focused_at) < settle_s;
     }
@@ -231,6 +234,7 @@ pub const Pane = struct {
     current_style: i32 = 0,
     previous_style: i32 = 0,
     cursor_changed_at: f32 = 0,
+    smear_drawn: bool = false,
     focused: bool = false,
     focused_at: f32 = 0,
     /// Where the shader leaves the pane's glass, for the desktop's blur to follow.
@@ -589,13 +593,13 @@ pub fn paneWantsFrames(p: *const Pane) bool {
 /// Runs the cursor shader over the pane's picture into `with_cursor`, and says which picture
 /// the pane's shader is to take: that one, or the picture as it is when there's nothing to draw.
 fn drawCursorInto(p: *Pane, look: *const Look, focused: bool) c_uint {
-    if (!focused or cursor.id == 0 or !cursorInPanes()) return p.input;
+    if (!focused or cursor.id == 0 or !cursorInPanes() or !drawsCursor(p, look)) return p.input;
     const pw = p.input_w;
     const ph = p.input_h;
     gl.epoxy_glUseProgram.?(cursor.id);
     // The pane's shader is told the time since its own last frame, not since this one.
     const last = p.last_us;
-    setUniforms(&cursor, p, pw, ph, p.scale, look, focused);
+    setUniforms(&cursor, p, pw, ph, look, focused);
     p.last_us = last;
     if (p.with_cursor == 0) {
         gl.epoxy_glGenTextures.?(1, &p.with_cursor);
@@ -623,10 +627,12 @@ fn drawCursorInto(p: *Pane, look: *const Look, focused: bool) c_uint {
 /// Runs the shader over the pane's last picture and draws what it makes into `sn`. Cheap: no
 /// picture is drawn or read back, so a shader that moves with time costs little per frame.
 pub fn drawOutput(p: *Pane, look: *const Look, focused: bool, sn: *gtk.Snapshot) bool {
+    p.smear_drawn = false;
     if (pane.id == 0 or p.input == 0) return false;
     const ctx = context orelse return false;
     const pw = p.input_w;
     const ph = p.input_h;
+    trackCursor(p, ph, p.scale, look);
     ctx.makeCurrent();
     defer gdk.GLContext.clearCurrent();
     const source = drawCursorInto(p, look, focused);
@@ -643,7 +649,7 @@ pub fn drawOutput(p: *Pane, look: *const Look, focused: bool, sn: *gtk.Snapshot)
     gl.epoxy_glViewport.?(0, 0, pw, ph);
     gl.epoxy_glDisable.?(gl.GL_BLEND);
     gl.epoxy_glUseProgram.?(pane.id);
-    setUniforms(&pane, p, pw, ph, p.scale, look, focused);
+    setUniforms(&pane, p, pw, ph, look, focused);
     // What the shader leaves see-through stays so: around a CRT's curved glass is the desktop,
     // and the blur behind the card follows the curve too (`measureShape`).
     gl.epoxy_glUniform4f.?(pane.loc.renux_background, 0, 0, 0, 0);
@@ -734,7 +740,8 @@ pub fn measureShape(p: *Pane) ?*const Shape {
     // A copy takes the uniforms, so the pane's own clock and cursor are as they were.
     var scratch = p.*;
     const step_f: f32 = @floatFromInt(shape_step);
-    setUniforms(&pane, &scratch, sw, sh, p.scale / step_f, &.{}, false);
+    trackCursor(&scratch, sh, p.scale / step_f, &.{});
+    setUniforms(&pane, &scratch, sw, sh, &.{}, false);
     gl.epoxy_glUniform4f.?(pane.loc.renux_background, 0, 0, 0, 0);
     gl.epoxy_glUniform2f.?(pane.loc.renux_origin, 0, 0);
     gl.epoxy_glActiveTexture.?(gl.GL_TEXTURE0);
@@ -790,11 +797,14 @@ const Held = struct {
 /// cursor, where it is and where it was, is drawn, so this costs little. A shader that follows
 /// the cursor's moves is still drawn once it has settled: some, such as a lantern's light, stay.
 pub fn drawCursor(s: *Pane, width: f32, height: f32, scale: f32, look: *const Look, sn: *gtk.Snapshot) void {
+    s.smear_drawn = false;
     if (cursor.id == 0) return;
     const ctx = context orelse return;
     const pw: c_int = @intFromFloat(@round(width * scale));
     const ph: c_int = @intFromFloat(@round(height * scale));
     if (pw < 1 or ph < 1) return;
+    trackCursor(s, ph, scale, look);
+    if (!drawsCursor(s, look)) return;
     ctx.makeCurrent();
     defer gdk.GLContext.clearCurrent();
     if (s.fbo == 0) gl.epoxy_glGenFramebuffers.?(1, &s.fbo);
@@ -807,7 +817,7 @@ pub fn drawCursor(s: *Pane, width: f32, height: f32, scale: f32, look: *const Lo
         gl.epoxy_glTexImage2D.?(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, 1, 1, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, &clear);
     }
     gl.epoxy_glUseProgram.?(cursor.id);
-    setUniforms(&cursor, s, pw, ph, scale, look, true);
+    setUniforms(&cursor, s, pw, ph, look, true);
 
     // Where it is and where it was, with room around for what's drawn beside it.
     const cur = s.current_cursor;
@@ -977,7 +987,62 @@ fn withOverrides(setting: []const u8, source: []const u8) ?[]u8 {
     return out.toOwnedSlice(gpa) catch null;
 }
 
-fn setUniforms(prog: *const Program, p: *Pane, pw: c_int, ph: c_int, scale: f32, look: *const Look, focused: bool) void {
+/// Mirror the bundled smear's early exits, but not a user's replacement shader.
+const Smear = struct {
+    duration: f32,
+    min_jump: f32,
+    opacity: f32,
+
+    fn fromSource(raw: []const u8, source: []const u8) ?Smear {
+        if (!std.mem.eql(u8, raw, @import("build_options").cursor_smear)) return null;
+        var duration: ?f32 = null;
+        var min_jump: ?f32 = null;
+        var opacity: ?f32 = null;
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            const param = parseParam(line) orelse continue;
+            if (std.mem.eql(u8, param.name, "DURATION")) duration = param.value;
+            if (std.mem.eql(u8, param.name, "MIN_JUMP")) min_jump = param.value;
+            if (std.mem.eql(u8, param.name, "OPACITY")) opacity = param.value;
+        }
+        return .{ .duration = duration orelse return null, .min_jump = min_jump orelse return null, .opacity = opacity orelse return null };
+    }
+
+    fn visible(smear: Smear, p: *const Pane, elapsed: f32) bool {
+        const cur = p.current_cursor;
+        const prev = p.previous_cursor;
+        if (elapsed >= smear.duration or smear.opacity == 0 or cur[3] <= 0 or prev[3] <= 0) return false;
+        const dx = (cur[0] + cur[2] * 0.5) - (prev[0] + prev[2] * 0.5);
+        const dy = (cur[1] - cur[3] * 0.5) - (prev[1] - prev[3] * 0.5);
+        return @sqrt(dx * dx + dy * dy) >= cur[3] * smear.min_jump;
+    }
+};
+
+fn drawsCursor(p: *Pane, look: *const Look) bool {
+    const smear = cursor.smear orelse return true;
+    p.smear_drawn = look.cursor_visible and smear.visible(p, clock() - p.cursor_changed_at);
+    return p.smear_drawn;
+}
+
+/// Even an invisible move is the starting point for the next jump. Keep the two
+/// cursor boxes in the shader's bottom-up pixel coordinates before deciding to draw.
+fn trackCursor(p: *Pane, ph: c_int, scale: f32, look: *const Look) void {
+    const fh: f32 = @floatFromInt(ph);
+    const c = look.cursor;
+    const box: [4]f32 = .{ c[0] * scale, fh - c[1] * scale, c[2] * scale, c[3] * scale };
+    const color = rgba(look.cursor_color, 1);
+    if (!std.meta.eql(box, p.current_cursor) or !std.meta.eql(color, p.current_color)) {
+        p.previous_cursor = p.current_cursor;
+        p.previous_color = p.current_color;
+        p.previous_style = p.current_style;
+        p.current_cursor = box;
+        p.current_color = color;
+        p.cursor_changed_at = clock();
+    }
+    p.current_style = look.cursor_style;
+}
+
+fn setUniforms(prog: *const Program, p: *Pane, pw: c_int, ph: c_int, look: *const Look, focused: bool) void {
     const loc = &prog.loc;
     const now = glib.getMonotonicTime();
     const fw: f32 = @floatFromInt(pw);
@@ -1000,21 +1065,7 @@ fn setUniforms(prog: *const Program, p: *Pane, pw: c_int, ph: c_int, scale: f32,
     gl.epoxy_glUniform1i.?(loc.focus, @intFromBool(focused));
     gl.epoxy_glUniform1f.?(loc.time_focus, p.focused_at);
 
-    // The cursor as Ghostty gives it: its left edge and its top edge counted up from the
-    // bottom, then its size, in the picture's pixels. A move or a new color keeps the last
-    // place as the previous one and notes the time, which is what trails are drawn from.
-    const c = look.cursor;
-    const box: [4]f32 = .{ c[0] * scale, fh - c[1] * scale, c[2] * scale, c[3] * scale };
-    const color = rgba(look.cursor_color, 1);
-    if (!std.meta.eql(box, p.current_cursor) or !std.meta.eql(color, p.current_color)) {
-        p.previous_cursor = p.current_cursor;
-        p.previous_color = p.current_color;
-        p.previous_style = p.current_style;
-        p.current_cursor = box;
-        p.current_color = color;
-        p.cursor_changed_at = time;
-    }
-    p.current_style = look.cursor_style;
+    const color = p.current_color;
     gl.epoxy_glUniform4fv.?(loc.current_cursor, 1, &p.current_cursor);
     gl.epoxy_glUniform4fv.?(loc.previous_cursor, 1, &p.previous_cursor);
     gl.epoxy_glUniform4fv.?(loc.current_cursor_color, 1, &p.current_color);
@@ -1046,6 +1097,37 @@ fn rgba(color: u32, alpha: f32) [4]f32 {
         @as(f32, @floatFromInt(color & 0xff)) / 255,
         alpha,
     };
+}
+
+test "smear measures each move from the last box, including skipped moves" {
+    const expect = std.testing.expect;
+    var p: Pane = .{};
+    var look: Look = .{ .cursor = .{ 0, 12, 8, 20 }, .cursor_visible = true };
+    var smear: Smear = .{ .min_jump = 1, .duration = 0.12, .opacity = 0.85 };
+    trackCursor(&p, 900, 1.5, &look);
+    try expect(!smear.visible(&p, 0)); // No previous cursor.
+    for (1..6) |i| {
+        look.cursor[0] = @floatFromInt(i * 8);
+        trackCursor(&p, 900, 1.5, &look);
+        try expect(!smear.visible(&p, 0));
+    }
+    look.cursor[1] += 20; // Exactly one cursor height, even at fractional scale.
+    trackCursor(&p, 900, 1.5, &look);
+    try expect(smear.visible(&p, 0));
+    try expect(!smear.visible(&p, 0.12));
+    smear.duration = 0.25;
+    try expect(smear.visible(&p, 0.12));
+    look.cursor[0] += 8; // Interrupt the jump.
+    trackCursor(&p, 900, 1.5, &look);
+    try expect(!smear.visible(&p, 0));
+    smear.min_jump = 0;
+    try expect(smear.visible(&p, 0));
+    smear.opacity = 0;
+    try expect(!smear.visible(&p, 0));
+    const bundled = @import("build_options").cursor_smear;
+    const defaults = Smear.fromSource(bundled, bundled) orelse return error.NoDefaults;
+    try expect(defaults.min_jump == 0 and defaults.duration > 0 and defaults.opacity > 0);
+    try expect(Smear.fromSource("edited", bundled) == null);
 }
 
 test "a shader's adjustable numbers are read from its marked constants" {
