@@ -291,6 +291,20 @@ pub var pad_y: f64 = 8;
 /// The theme's own background, for padding drawn in the theme's color.
 pub var theme_bg: u32 = 0;
 const size_debounce_ms = 200;
+
+// An isolated resize can settle quickly. Keep coalescing a drag even when the
+// first timeout has fired: the divider may cross a cell only every few frames.
+fn sizeDelay(last_us: i64, now_us: i64) c_uint {
+    return if (now_us - last_us >= size_debounce_ms * std.time.us_per_ms) 64 else size_debounce_ms;
+}
+
+test "slow resizes stay coalesced after the first timeout" {
+    try std.testing.expectEqual(64, sizeDelay(0, 1_000_000));
+    try std.testing.expectEqual(200, sizeDelay(1_000_000, 1_095_000));
+    try std.testing.expectEqual(200, sizeDelay(1_095_000, 1_190_000));
+    try std.testing.expectEqual(64, sizeDelay(1_190_000, 1_500_000));
+}
+
 const glide_armed_us = 400_000;
 const glide_unanswered_us = 250_000;
 const glide_fingers_gone_us = 300_000;
@@ -801,6 +815,7 @@ pub const TermView = struct {
     sent_cols: u16 = 0,
     sent_rows: u16 = 0,
     size_timer: c_uint = 0,
+    last_size_us: i64 = 0,
     frozen: bool = false,
     flash_timer: c_uint = 0,
     drag_idle: c_uint = 0,
@@ -1253,9 +1268,10 @@ pub const TermView = struct {
         if (cols == v.want_cols and rows == v.want_rows) return;
         v.want_cols = cols;
         v.want_rows = rows;
-        // Layout changes report many sizes in a row; only the last one matters.
+        const now = glib.getMonotonicTime();
         if (v.size_timer != 0) _ = glib.Source.remove(v.size_timer);
-        v.size_timer = glib.timeoutAdd(size_debounce_ms, &applySize, v);
+        v.size_timer = glib.timeoutAdd(sizeDelay(v.last_size_us, now), &applySize, v);
+        v.last_size_us = now;
     }
 
     /// Tells the server a new pane's size straight away, from the room its card will have
@@ -1269,6 +1285,9 @@ pub const TermView = struct {
         v.want_cols = @intFromFloat(@min(fit_cols, 65535));
         v.want_rows = @intFromFloat(@min(fit_rows, 65535));
         v.sendSize();
+        // A new pane starts smaller and springs into place. Don't send the shell
+        // those intermediate sizes right after we gave it its final dimensions.
+        v.last_size_us = glib.getMonotonicTime();
     }
 
     fn applySize(data: ?*anyopaque) callconv(.c) c_int {
@@ -4131,14 +4150,26 @@ fn cellColors(f: *const term_mod.Frame, cl: term_mod.Cell) Colors {
     return .{ .fg = fg, .bg = bg };
 }
 
+fn linearChannel(v: u8) f64 {
+    const x = @as(f64, @floatFromInt(v)) / 255;
+    return if (x <= 0.03928) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4);
+}
+
+// Contrast checks visit every character of a run, but a channel has only 256 values.
+const linear_channels: [256]f64 = blk: {
+    @setEvalBranchQuota(100_000);
+    var values: [256]f64 = undefined;
+    for (&values, 0..) |*value, i| value.* = linearChannel(@intCast(i));
+    break :blk values;
+};
+
 fn luminance(c: u32) f64 {
-    const lin = struct {
-        fn f(v: u32) f64 {
-            const x = @as(f64, @floatFromInt(v & 0xff)) / 255;
-            return if (x <= 0.03928) x / 12.92 else std.math.pow(f64, (x + 0.055) / 1.055, 2.4);
-        }
-    }.f;
-    return 0.2126 * lin(c >> 16) + 0.7152 * lin(c >> 8) + 0.0722 * lin(c);
+    const lin = &linear_channels;
+    return 0.2126 * lin[(c >> 16) & 255] + 0.7152 * lin[(c >> 8) & 255] + 0.0722 * lin[c & 255];
+}
+
+test "channel lookup preserves the contrast calculation" {
+    for (linear_channels, 0..) |value, i| try std.testing.expectEqual(linearChannel(@intCast(i)), value);
 }
 
 /// Text colors too close to their background move toward black or white until they read.

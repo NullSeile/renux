@@ -771,7 +771,6 @@ pub const App = struct {
         // hidden, the top-left pane's title makes room for the corner.
         a.corner = corner.as(gtk.Widget);
         a.stack = gtk.Stack.new();
-        a.stack.setTransitionType(.crossfade);
         a.stack.as(gtk.Widget).addCssClass("panes");
         a.stack.as(gtk.Widget).setVexpand(1);
         a.status = adw.StatusPage.new();
@@ -1805,7 +1804,12 @@ pub const App = struct {
         const s = a.server orelse return;
         switch (s.state) {
             .online => {
-                if (a.current) |h| a.stack.setVisibleChildName(h.page.ptr);
+                if (a.current) |h| {
+                    // Show the first connected workspace without fading in from a blank
+                    // status page. Keep crossfades for subsequent host changes.
+                    a.stack.setVisibleChildName(h.page.ptr);
+                    a.stack.setTransitionType(.crossfade);
+                }
                 if (!a.was_online) if (a.workspace) |w| w.resendSizes();
                 a.was_online = true;
             },

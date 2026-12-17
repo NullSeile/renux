@@ -1093,15 +1093,17 @@ pub const Server = struct {
     }
 
     /// Connects the terminals of a session's other tabs ahead of time and keeps them, so the
-    /// first switch to a tab shows its panes at once too. A dozen at most, nearest tabs first.
+    /// first switch to a tab shows its panes at once too. Warm at most a dozen per pass.
     pub fn readyTerminals(s: *Server, session_id: []const u8, shown_window: ?[]const u8) void {
         const v = s.sessionView(session_id) orelse return;
-        var room: usize = max_parked / 2;
+        // Guessing the next tab must not evict a live terminal. Leave one slot for the
+        // pane we are leaving: it can be parked before its replacement is unparked.
+        var room = @min(max_parked / 2, (max_parked - 1) -| s.parked.items.len);
         for (v.windows) |w| {
             if (shown_window) |id| if (eql(w.id, id)) continue;
             for (w.layers) |l| for (l.blocks) |b| {
-                if (!b.isTerminal() or s.streams.contains(b.id)) continue;
                 if (room == 0) return;
+                if (!b.isTerminal() or s.streams.contains(b.id)) continue;
                 room -= 1;
                 if (s.terminal(session_id, b.id) != null) s.parkTerminal(b.id);
             };
@@ -2111,6 +2113,36 @@ test "a successful default keymap is parsed without a legacy retry" {
     try std.testing.expectEqual(@as(u64, 1), c.next_id);
     try std.testing.expectEqual(@as(usize, 1), s.config_bindings.len);
     try std.testing.expectEqualStrings("pane.zoom", s.config_bindings[0].action);
+}
+
+test "repeated prefetch leaves room for a switch and never evicts parked terminals" {
+    const s = try gpa.create(Server);
+    s.* = .{ .url = try gpa.dupe(u8, ""), .client_label = try gpa.dupe(u8, "") };
+    defer s.destroy();
+    try s.sessions.append(gpa, .{ .id = try gpa.dupe(u8, "s"), .label = try gpa.dupe(u8, "") });
+    const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\{"session_id":"s","windows":[{"window_id":"w","layers":[{}]}]}
+    , .{});
+    defer parsed.deinit();
+    const v = (try view.parse(parsed.value)).?;
+    try s.views.put(gpa, v.session_id, v);
+    const a = v.arena.allocator();
+    const blocks = try a.alloc(view.Block, max_parked + 1);
+    for (blocks, 0..) |*b, i| b.* = .{ .id = try std.fmt.allocPrint(a, "b{d}", .{i}), .label = "", .creator = "rex.terminal", .owner = null, .flavor = "" };
+    v.windows[0].layers[0].blocks = blocks;
+    s.readyTerminals("s", "w");
+    try std.testing.expectEqual(0, s.parked.items.len);
+    s.readyTerminals("s", null);
+    try std.testing.expectEqual(max_parked / 2, s.parked.items.len);
+    for (0..4) |_| s.readyTerminals("s", null);
+    try std.testing.expectEqual(max_parked - 1, s.parked.items.len);
+    _ = s.terminal("s", "leaving") orelse return error.NoStream;
+    s.parkTerminal("leaving");
+    try std.testing.expect(s.streams.contains("b0"));
+    // A different set of candidates must not displace the oldest parked terminal.
+    std.mem.reverse(view.Block, blocks);
+    s.readyTerminals("s", null);
+    try std.testing.expect(s.streams.contains("b0") and !s.streams.contains(blocks[0].id));
 }
 
 test "refreshing an empty session list clears stale sessions" {
