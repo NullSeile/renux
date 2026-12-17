@@ -431,6 +431,7 @@ const Canvas = extern struct {
         defer if (v.shader_view) |sv| sv.as(gtk.Widget).queueDraw();
         // The window's cursor layer follows the cursor this drew, if this pane has it.
         defer if (on_drawn) |f| f(v);
+        v.forgetPendingDraw();
         snapshotTermImpl(v, sn);
     }
 
@@ -594,7 +595,9 @@ const ShaderView = extern struct {
         _ = shader.drawOutput(&v.shader_pane, &look, focused, sn);
         // A shader that moves with time draws the pane with the keyboard again every frame, as
         // Ghostty does; the others keep their last frame until the pane changes.
-        if (focused and v.shader_tick == 0 and shader.paneWantsFrames(&v.shader_pane)) v.shader_tick = self.as(gtk.Widget).addTickCallback(&shaderTick, v, null);
+        if (focused and v.shader_tick == 0 and (v.shader_pane.smear_drawn or shader.paneWantsFrames(&v.shader_pane))) {
+            v.shader_tick = self.as(gtk.Widget).addTickCallback(&shaderTick, v, null);
+        }
     }
 
     fn shaderTick(widget: *gtk.Widget, _: *gdk.FrameClock, data: ?*anyopaque) callconv(.c) c_int {
@@ -743,6 +746,27 @@ pub fn blinkReset() void {
     if (blink_timer != 0) _ = glib.Source.remove(blink_timer);
     blink_timer = 0;
     blink_on = true;
+}
+
+// The panes share a frame clock. While typing, show other panes' output with the
+// next echo when possible, rather than starting a frame just before it arrives.
+const typing_gap_us = 100 * std.time.us_per_ms;
+var last_press: i64 = 0;
+var typing_until: i64 = 0;
+var waiting_panes: std.ArrayList(*TermView) = .empty;
+var waiting_timer: c_uint = 0;
+
+fn flushPendingDraws() void {
+    if (waiting_timer == 0) return;
+    _ = glib.Source.remove(waiting_timer);
+    _ = paintWaiting(null);
+}
+
+fn paintWaiting(_: ?*anyopaque) callconv(.c) c_int {
+    waiting_timer = 0;
+    for (waiting_panes.items) |pane| pane.widget().queueDraw();
+    waiting_panes.clearRetainingCapacity();
+    return 0;
 }
 
 pub const TermView = struct {
@@ -1022,8 +1046,26 @@ pub const TermView = struct {
     fn changed(ctx: *anyopaque) void {
         const v: *TermView = @ptrCast(@alignCast(ctx));
         if (perf_log and key_at != 0 and echo_at == 0) echo_at = glib.getMonotonicTime();
-        if (v.copy_mode == null) v.widget().queueDraw();
+        if (v.copy_mode == null) v.queueOutput();
         v.updateTitle();
+    }
+
+    fn queueOutput(v: *TermView) void {
+        const w = v.widget();
+        if (v.active_pane or w.hasFocus() != 0 or glib.getMonotonicTime() >= typing_until) {
+            flushPendingDraws();
+            return w.queueDraw();
+        }
+        // Only delay drawing, never input modes or VT processing. If the next key has
+        // no echo (e.g. a password prompt), flush after at most one fast typing interval.
+        if (v.term()) |t| t.readModes();
+        if (std.mem.indexOfScalar(*TermView, waiting_panes.items, v) != null) return;
+        waiting_panes.append(gpa, v) catch return w.queueDraw();
+        if (waiting_timer == 0) waiting_timer = glib.timeoutAdd(80, &paintWaiting, null);
+    }
+
+    fn forgetPendingDraw(v: *TermView) void {
+        if (std.mem.indexOfScalar(*TermView, waiting_panes.items, v)) |i| _ = waiting_panes.swapRemove(i);
     }
 
     pub fn setTitleLabel(v: *TermView, label: *gtk.Label) void {
@@ -1120,6 +1162,7 @@ pub const TermView = struct {
         v.title_label = null;
         v.canvas.view = null;
         if (blink_view == v) blink_view = null;
+        v.forgetPendingDraw();
         if (v.own_font) |*f| f.deinit();
         if (v.preedit) |p| gpa.free(p);
         v.dropRows();
@@ -1273,6 +1316,9 @@ pub const TermView = struct {
     /// Sends a key press to the program, remembering which key on the keyboard it came from
     /// (0 when unknown). A key already held is sent as a repeat.
     pub fn sendPress(v: *TermView, key: keys.Key, keycode: c_uint) void {
+        const now = glib.getMonotonicTime();
+        if (now - last_press <= typing_gap_us) typing_until = now + typing_gap_us;
+        last_press = now;
         var out = key;
         if (keycode != 0) {
             if (v.heldIndex(keycode)) |i| {
@@ -2840,6 +2886,9 @@ pub const TermView = struct {
     }
 
     fn onFocusIn(_: *gtk.EventControllerFocus, v: *TermView) callconv(.c) void {
+        last_press = 0;
+        typing_until = 0;
+        flushPendingDraws();
         // The pane is being looked at, by a click, a key, its tab being picked or the window
         // coming to the front: whatever finished or rang in it has been seen.
         v.server.clearAttention(v.block_id);
@@ -3788,6 +3837,7 @@ fn renderFrame(v: *TermView, t: *term_mod.Term) void {
     // the picture, and not jumping about under or beside the text while it moves.
     if (v.copy_spans.items.len > 0) t.frame.cursor_visible = false;
     if (v.copy_node == null) return;
+    t.invalidateFrame();
     const f = &t.frame;
     for (v.copy_spans.items) |s| {
         if (s.row >= f.rows) continue;

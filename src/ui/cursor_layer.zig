@@ -57,7 +57,14 @@ pub const CursorLayer = extern struct {
         const native = w.getNative() orelse return;
         const scale: f32 = if (native.getSurface()) |s| @floatCast(s.getScale()) else 1;
         shader.drawCursor(&state, @floatFromInt(w.getWidth()), @floatFromInt(w.getHeight()), scale, &look, sn);
-        if (tick == 0 and shader.cursor.wantsFrames(&state)) tick = w.addTickCallback(&ticked, null, null);
+        // A rendered smear needs a clearing snapshot even if drawing took its whole lifetime.
+        if (state.smear_drawn or shader.cursor.wantsFrames(&state)) {
+            if (tick == 0) tick = w.addTickCallback(&ticked, null, null);
+        } else if (tick != 0) {
+            // A short move already cleared the old trail with this empty snapshot.
+            w.removeTickCallback(tick);
+            tick = 0;
+        }
     }
 
     fn ticked(widget: *gtk.Widget, _: *gdk.FrameClock, _: ?*anyopaque) callconv(.c) c_int {
