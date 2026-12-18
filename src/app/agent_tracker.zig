@@ -135,6 +135,7 @@ pub const Tracker = struct {
             .repo = repo,
             .branch = mem.dupe(u8, target.branch) catch return w.retire(),
             .base = if (target.base) |base| mem.dupe(u8, base) catch return w.retire() else null,
+            .edit_number = target.edit_number,
         };
         w.number = number;
         if (a.pending) |old| old.retire();
@@ -148,7 +149,12 @@ pub const Tracker = struct {
         for (t.agents.items) |*a| {
             if (a.root.token != token) continue;
             if (explicit) |e| {
-                if (e.branch.len != 0) return t.checkNamed(a, path, .{ .repo = e.repo, .branch = e.branch, .base = e.base }, null);
+                if (e.branch.len != 0) return t.checkNamed(a, path, .{
+                    .repo = e.repo,
+                    .branch = e.branch,
+                    .base = if (e.base.len != 0) e.base else null,
+                    .edit_number = e.number,
+                }, null);
             }
             if (kind == .refresh) {
                 const w = a.work orelse return;

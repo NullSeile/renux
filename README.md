@@ -158,16 +158,24 @@ whole checkout, not just an individual agent's edits. Untracked files are exclud
 
 On Linux, enable **Developer → Views → Agent board** to reveal **Track GitHub pull
 requests** under **Agent Board · Local Repositories**. It’s off by default. With it on,
-Renux watches recognized local agents’ children for `git commit`, `git push` and `gh pr create`
-even while the board is closed. It checks the worktree the command used, including linked
-worktrees, with your signed-in GitHub CLI (`gh`). It doesn’t install hooks, read terminal
-output or save command lines.
+Renux watches Git and GitHub CLI commands run by recognized local agents, even while
+the board is closed. It checks the worktree the command used, including linked worktrees,
+and verifies PRs with your signed-in GitHub CLI (`gh`). It doesn’t install hooks, read
+terminal output or save command lines.
 
-For Git activity, Renux looks for one open PR on GitHub.com matching the observed
-branch and commit. For `gh pr create` with both `--head` and `--base`, Renux can match
-those branches even in a temporary checkout. It requires a GitHub.com `origin` matching
-any `--repo` flag, and skips forks, ambiguous matches and repositories with more than
-30 open PRs for this kind of lookup.
+For `git commit`, explicit pushes of the current branch and ordinary `gh pr create`
+commands, Renux looks for one open PR on GitHub.com matching the observed branch
+and commit. For `gh pr create` with both `--head` and `--base`, Renux can match
+those branches even in a temporary checkout.
+
+Renux also recognizes edits such as `gh pr edit 44 -R owner/repo --body-file -` and
+`gh api repos/owner/repo/pulls/44 --method PATCH --input -`. The PR number and
+repository must be explicit, and the checkout must be on the PR’s source branch.
+Viewing a PR or fetching a branch won’t claim it for the agent.
+
+For explicit branch and edit commands, Renux checks the checkout’s GitHub.com `origin`
+and compares the command with open PRs locally. It skips forks, ambiguous matches and
+repositories with more than 30 open PRs for these lookups.
 
 If Renux missed a PR, copy its `https://github.com/owner/repo/pull/123` URL, select
 the local agent’s card and press `Shift+P`. Renux verifies the PR before replacing a

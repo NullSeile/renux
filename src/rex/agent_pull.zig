@@ -8,14 +8,17 @@ pub const Target = struct {
     oid: ?[]const u8 = null,
     repo: ?[]const u8 = null,
     base: ?[]const u8 = null,
+    // An observed edit is a local filter, not a verified number to send to GitHub.
+    edit_number: ?u64 = null,
 
     fn valid(t: Target, known: ?u64) bool {
-        if (known == 0) return false;
+        if (known == 0 or t.edit_number == 0) return false;
+        if (t.edit_number != null and (t.branch.len == 0 or t.oid != null or t.repo == null)) return false;
         if (t.repo) |repo| if (!validRepo(repo)) return false;
         if (t.branch.len == 0) return t.repo != null and t.oid == null and known != null;
         if (t.oid) |oid| {
             if (!validOid(oid)) return false;
-        } else if (t.repo == null or t.base == null) return false;
+        } else if (t.repo == null or (t.base == null and t.edit_number == null)) return false;
         return t.branch[0] != '-' and std.mem.indexOfAny(u8, t.branch, "\x00\r\n\t :") == null;
     }
 };
@@ -88,6 +91,7 @@ pub const Pull = struct {
         const link = parseUrl(p.url) orelse return false;
         if (link.number != p.number or !validOid(p.headRefOid) or std.mem.indexOfAny(u8, p.headRefName, "\x00\r\n") != null) return false;
         if (target.repo) |repo| if (!std.ascii.eqlIgnoreCase(repo, link.repo)) return false;
+        if (target.edit_number) |n| if (n != p.number) return false;
         if (target.branch.len == 0) return target.repo != null and known == p.number;
         if (!std.mem.eql(u8, p.headRefName, target.branch)) return false;
         // Without a commit, the same branch name on a fork is not enough.
@@ -105,8 +109,8 @@ fn validOid(oid: []const u8) bool {
 fn parse(text: []const u8, target: Target, known: ?u64) ?std.json.Parsed(Pull) {
     if (text.len > 64 * 1024) return null;
     const opts: std.json.ParseOptions = .{ .allocate = .alloc_always };
-    // Explicit heads might be private to a different host. Match locally instead of
-    // sending the agent's arguments. Abstain if the result could be truncated.
+    // A bare owner/repo may refer to another host. Match observed branches and PR
+    // numbers locally rather than sending them. Abstain if the list could be truncated.
     if (known == null and target.oid == null) {
         const list = std.json.parseFromSlice([]Pull, gpa, text, opts) catch return null;
         var match: ?Pull = null;
@@ -229,6 +233,14 @@ test "discover one open PR at the observed tip, then follow its number across ne
     try std.testing.expect(parse(same, different_base, null) == null);
     try std.testing.expect(parse(same[0 .. same.len - 1] ++ "," ++ same[1..], named, null) == null);
     const fork = "[{\"isCrossRepository\":true," ++ open[1..] ++ "]";
+    const edit: Target = .{ .branch = target.branch, .repo = "example/repo", .edit_number = 184 };
+    try std.testing.expect(edit.valid(null));
+    const edited = parse(same, edit, null).?;
+    defer edited.deinit();
+    try std.testing.expect(parse(same, .{ .branch = target.branch, .repo = edit.repo, .edit_number = 185 }, null) == null);
+    try std.testing.expect(parse(same, .{ .branch = "main", .repo = edit.repo, .edit_number = 184 }, null) == null);
+    try std.testing.expect(parse(same, .{ .branch = target.branch, .repo = "other/repo", .edit_number = 184 }, null) == null);
+    try std.testing.expect(parse(fork, edit, null) == null);
     const requested = parse(same, named, null).?;
     defer requested.deinit();
     try std.testing.expect(parse(fork, named, null) == null);

@@ -10,11 +10,11 @@ const max_roots = 128;
 const max_children = 64;
 
 pub const Root = struct { pid: i32, token: u64 };
-pub const Kind = enum { commit, push, create, refresh };
-pub const Explicit = struct { repo: ?[]const u8, branch: []const u8, base: []const u8 };
+pub const Kind = enum { commit, push, create, refresh, edit, api };
+pub const Explicit = struct { repo: ?[]const u8, branch: []const u8, base: []const u8, number: ?u64 };
 pub const Notify = *const fn (*anyopaque, u64, []const u8, Kind, ?Explicit) void;
 
-// Only the repo and branch names survive the scan. The idle owns its copy, and the
+// Only the repo, branch names and PR number survive the scan. The idle owns its copy, and the
 // callback borrows slices into it, even if gh has already exited.
 const Selectors = struct {
     repo: [141]u8 = @splat(0),
@@ -23,10 +23,16 @@ const Selectors = struct {
     repo_len: usize = 0,
     head_len: usize = 0,
     base_len: usize = 0,
+    number: ?u64 = null,
 
     fn explicit(s: *const Selectors) ?Explicit {
-        if (s.base_len == 0) return null;
-        return .{ .repo = if (s.repo_len == 0) null else s.repo[0..s.repo_len], .branch = s.head[0..s.head_len], .base = s.base[0..s.base_len] };
+        if (s.base_len == 0 and s.number == null) return null;
+        return .{
+            .repo = if (s.repo_len == 0) null else s.repo[0..s.repo_len],
+            .branch = s.head[0..s.head_len],
+            .base = s.base[0..s.base_len],
+            .number = s.number,
+        };
     }
 };
 
@@ -441,8 +447,12 @@ fn command(fd: i32, git: bool, dir: *Path) ?Command {
     for (0..8) |_| {
         const word = arg(fd, buf[0..32]) orelse return null;
         if (!git) {
-            if (!std.mem.eql(u8, word, "pr") or !std.mem.eql(u8, arg(fd, buf[0..8]) orelse return null, "create")) return null;
-            return .{ .kind = .create };
+            if (std.mem.eql(u8, word, "api")) return .{ .kind = .api };
+            if (!std.mem.eql(u8, word, "pr")) return null;
+            const verb = arg(fd, buf[0..8]) orelse return null;
+            if (std.mem.eql(u8, verb, "edit")) return .{ .kind = .edit };
+            if (std.mem.eql(u8, verb, "create")) return .{ .kind = .create };
+            return null;
         }
         if (std.mem.eql(u8, word, "--no-optional-locks") or std.mem.eql(u8, word, "--no-pager")) continue;
         if (std.mem.eql(u8, word, "-C") and dest == null) {
@@ -489,10 +499,34 @@ fn validHead(head: []const u8) bool {
     return true;
 }
 
+// Accept only the PR itself, not issues, comments, reviews or an arbitrary API endpoint.
+fn editNumber(kind: Kind, operand: []const u8, selectors: *Selectors) ?u64 {
+    const api = kind == .api;
+    const digits = if (api or std.mem.startsWith(u8, operand, "https://github.com/")) blk: {
+        if (selectors.repo_len != 0) return null;
+        const path = if (api and std.mem.startsWith(u8, operand, "/")) operand[1..] else operand;
+        const prefix = if (api) "repos/" else "https://github.com/";
+        const marker = if (api) "/pulls/" else "/pull/";
+        if (!std.mem.startsWith(u8, path, prefix)) return null;
+        const sep = std.mem.lastIndexOf(u8, path, marker) orelse return null;
+        if (sep <= prefix.len) return null;
+        const repo = path[prefix.len..sep];
+        if (!validRepo(repo)) return null;
+        @memcpy(selectors.repo[0..repo.len], repo);
+        selectors.repo_len = repo.len;
+        break :blk path[sep + marker.len ..];
+    } else operand;
+    if (digits.len == 0 or digits[0] == '0' or std.mem.indexOfNone(u8, digits, "0123456789") != null) return null;
+    return std.fmt.parseInt(u64, digits, 10) catch null;
+}
+
 // Only a validated gh head can override the observed checkout. Pushing a different
 // ref or deleting one is still not a signal for this checkout.
 fn activityKind(fd: i32, kind: Kind, root: []const u8, selectors: *Selectors) ?Kind {
     if (kind == .commit) return .commit;
+    const editing = kind == .edit or kind == .api;
+    var patch = false;
+    var has_edit = false;
     var remote = false;
     var pushed = false;
     for (0..24) |_| {
@@ -501,6 +535,17 @@ fn activityKind(fd: i32, kind: Kind, root: []const u8, selectors: *Selectors) ?K
         // A bare `git push` can send any branch configured for the remote. It can
         // prompt another check of an observed commit, not establish a new one.
         if (n == 0) {
+            if (editing) {
+                // gh's default repo can differ from origin, even for a numbered edit.
+                if (selectors.repo_len == 0 or selectors.number == null or !has_edit or (kind == .api and !patch)) return null;
+                // An edit can be made from a different branch. Verify this one against GitHub.
+                var buf: [512]u8 = undefined;
+                const head = checkoutBranch(root, &buf) orelse return null;
+                if (head.len >= selectors.head.len or !validHead(head)) return null;
+                @memcpy(selectors.head[0..head.len], head);
+                selectors.head_len = head.len;
+                return .edit;
+            }
             if (selectors.repo_len != 0 and selectors.head_len == 0) return null;
             // Without a local commit, don't assume which base an existing PR should target.
             if (selectors.head_len != 0 and selectors.base_len == 0) return null;
@@ -513,11 +558,26 @@ fn activityKind(fd: i32, kind: Kind, root: []const u8, selectors: *Selectors) ?K
                 if (linux.read(fd, @ptrCast(b), 1) != 1) return null;
                 if (b.* == 0 or b.* == '=') break word[0..i];
             } else return null;
-            if (kind == .create and oneOf(flag, &.{ "-R", "--repo" })) {
+            if ((kind == .create or kind == .edit) and oneOf(flag, &.{ "-R", "--repo" })) {
                 if (selectors.repo_len != 0) return null;
                 const repo = arg(fd, &selectors.repo) orelse return null;
                 if (!validRepo(repo)) return null;
                 selectors.repo_len = repo.len;
+                continue;
+            }
+            if (editing) {
+                if (kind == .api and oneOf(flag, &.{ "-X", "--method" })) {
+                    var method: [8]u8 = undefined;
+                    if (patch or !std.mem.eql(u8, arg(fd, &method) orelse return null, "PATCH")) return null;
+                    patch = true;
+                    continue;
+                }
+                const value = if (kind == .api)
+                    oneOf(flag, &.{ "--input", "-f", "--raw-field", "-F", "--field" })
+                else
+                    oneOf(flag, &.{ "-t", "--title", "-b", "--body", "-F", "--body-file" });
+                if (!value or !skipValue(fd)) return null;
+                has_edit = true;
                 continue;
             }
             if (kind == .create and oneOf(flag, &.{ "-H", "--head" })) {
@@ -539,6 +599,10 @@ fn activityKind(fd: i32, kind: Kind, root: []const u8, selectors: *Selectors) ?K
                 if (oneOf(flag, &.{ "-f", "--fill", "--fill-first", "--fill-verbose", "-d", "--draft" })) continue;
                 if (!oneOf(flag, &.{ "-t", "--title", "-b", "--body", "-F", "--body-file", "-l", "--label", "-r", "--reviewer", "-a", "--assignee" }) or !skipValue(fd)) return null;
             } else if (!oneOf(flag, &.{ "-u", "--set-upstream", "-q", "--quiet", "-f", "--force", "--force-with-lease", "--no-verify", "--porcelain", "-v", "--verbose" })) return null;
+        } else if (editing) {
+            if (selectors.number != null) return null;
+            const rest = arg(fd, word[1..]) orelse return null;
+            selectors.number = editNumber(kind, word[0 .. rest.len + 1], selectors) orelse return null;
         } else if (kind != .push or pushed) {
             return null;
         } else if (!remote) {
@@ -596,13 +660,18 @@ fn gitFile(root: []const u8, file: []const u8, out: *Path) ?[:0]const u8 {
     return std.fmt.bufPrintSentinel(out, "{s}/{s}", .{ gitdir, file }, 0) catch null;
 }
 
-fn currentBranch(root: []const u8, ref: []const u8) bool {
+fn checkoutBranch(root: []const u8, contents: []u8) ?[]const u8 {
     var buf: Path = undefined;
-    var contents: [512]u8 = undefined;
-    const path = gitFile(root, "HEAD", &buf) orelse return false;
-    const head = readAt(linux.AT.FDCWD, path, &contents) orelse return false;
+    const path = gitFile(root, "HEAD", &buf) orelse return null;
+    const head = readAt(linux.AT.FDCWD, path, contents) orelse return null;
     const prefix = "ref: refs/heads/";
-    return std.mem.startsWith(u8, head, prefix) and std.mem.eql(u8, ref, std.mem.trimEnd(u8, head[prefix.len..], "\r\n"));
+    if (!std.mem.startsWith(u8, head, prefix)) return null;
+    return std.mem.trimEnd(u8, head[prefix.len..], "\r\n");
+}
+
+fn currentBranch(root: []const u8, ref: []const u8) bool {
+    var contents: [512]u8 = undefined;
+    return std.mem.eql(u8, ref, checkoutBranch(root, &contents) orelse return false);
 }
 
 fn watchLog(events: i32, root: []const u8) ?i32 {
@@ -692,6 +761,54 @@ test "agent watch preserves only explicit gh create targets, independent of chec
         try std.testing.expectEqualStrings("feat/task", target.branch);
         try std.testing.expectEqualStrings("main", target.base);
         if (case.repo) |repo| try std.testing.expectEqualStrings(repo, target.repo.?) else try std.testing.expect(target.repo == null);
+    }
+}
+
+test "only numbered PR writes can claim an edit, with the observed checkout branch" {
+    if (!supported) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(std.testing.io, ".git");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".git/HEAD", .data = "ref: refs/heads/feat/board\n" });
+    var root_buf: [64]u8 = undefined;
+    const root = try std.fmt.bufPrint(&root_buf, "/proc/self/fd/{d}", .{tmp.dir.handle});
+    const endpoint = "repos/zenodea/renux/pulls/44\x00";
+    const patch = "--method\x00PATCH\x00--input\x00-\x00";
+    const Case = struct { args: []const u8, accept: bool = false };
+    for ([_]Case{
+        .{ .args = "api\x00" ++ endpoint ++ patch, .accept = true },
+        .{ .args = "api\x00-X\x00PATCH\x00/" ++ endpoint ++ "-f\x00body=private\x00", .accept = true },
+        .{ .args = "pr\x00edit\x0044\x00--repo\x00zenodea/renux\x00--body-file\x00-\x00", .accept = true },
+        .{ .args = "pr\x00edit\x00https://github.com/zenodea/renux/pull/44\x00--title\x00private\x00", .accept = true },
+        .{ .args = "pr\x00edit\x0044\x00--body-file\x00-\x00" },
+        .{ .args = "pr\x00edit\x00https://github.com/zenodea/renux/pull/44\x00-R\x00other/repo\x00--body=x\x00" },
+        .{ .args = "api\x00" ++ endpoint },
+        .{ .args = "api\x00" ++ endpoint ++ "-X\x00GET\x00--input\x00-\x00" },
+        .{ .args = "api\x00" ++ endpoint ++ patch ++ "-X\x00GET\x00" },
+        .{ .args = "api\x00" ++ endpoint ++ patch ++ "--hostname\x00other.example\x00" },
+        .{ .args = "api\x00" ++ endpoint ++ patch ++ endpoint },
+        .{ .args = "api\x00repos/zenodea/renux/pulls/44/reviews\x00" ++ patch },
+        .{ .args = "api\x00repos/zenodea/renux/pulls/44?x=1\x00" ++ patch },
+        .{ .args = "api\x00graphql\x00" ++ patch },
+        .{ .args = "pr\x00edit\x0044\x00" },
+        .{ .args = "pr\x00edit\x0044\x00--title\x00private\x00--help\x00" },
+        .{ .args = "pr\x00view\x0044\x00" },
+    }) |case| {
+        const fd = asFd(linux.memfd_create("agent-edit-test", linux.MFD.CLOEXEC)) orelse return error.SkipZigTest;
+        defer _ = linux.close(fd);
+        try std.testing.expectEqual(@as(usize, 3), linux.write(fd, "gh\x00", 3));
+        try std.testing.expectEqual(case.args.len, linux.write(fd, case.args.ptr, case.args.len));
+        _ = linux.lseek(fd, 0, 0);
+        var dir: Path = undefined;
+        var selectors: Selectors = .{};
+        const kind = if (command(fd, false, &dir)) |c| activityKind(fd, c.kind, root, &selectors) else null;
+        try std.testing.expectEqual(@as(?Kind, if (case.accept) .edit else null), kind);
+        if (case.accept) {
+            const e = selectors.explicit().?;
+            try std.testing.expectEqual(@as(?u64, 44), e.number);
+            try std.testing.expectEqualStrings("zenodea/renux", e.repo.?);
+            try std.testing.expectEqualStrings("feat/board", e.branch);
+        }
     }
 }
 
