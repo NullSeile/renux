@@ -640,6 +640,83 @@ const ShaderView = extern struct {
 
 /// One row's drawing, kept while the row's contents stay the same.
 const RowCache = struct { hash: u64 = 0, node: ?*gsk.RenderNode = null };
+
+// GTK caches a small fill mask by path identity. Rebuilding identical paths on every
+// redraw keeps adding masks to the atlas, even when only the text changed.
+const BackgroundPaths = struct {
+    const limit = 24;
+    const Equal = *const @TypeOf(gsk.Path.equal);
+    paths: [limit]*gsk.Path = undefined,
+    len: usize = 0,
+
+    // gsk_path_equal arrived in GTK 4.22. Keep the old uncached drawing on earlier GTKs.
+    fn lookupEqual() ?Equal {
+        const lib = std.c.dlopen(null, .{ .LAZY = true }) orelse return null;
+        defer _ = std.c.dlclose(lib);
+        return @ptrCast(std.c.dlsym(lib, "gsk_path_equal"));
+    }
+
+    // Consume the new path and return one owned reference. Groups can change order
+    // or color; only the complete snapped geometry decides whether a path matches.
+    fn reuse(prev: *BackgroundPaths, path: *gsk.Path, equal: Equal) *gsk.Path {
+        for (prev.paths[0..prev.len], 0..) |old, i| {
+            if (equal(old, path) == 0) continue;
+            prev.len -= 1;
+            prev.paths[i] = prev.paths[prev.len];
+            path.unref();
+            return old;
+        }
+        return path;
+    }
+
+    fn clear(self: *BackgroundPaths) void {
+        for (self.paths[0..self.len]) |path| path.unref();
+        self.len = 0;
+    }
+};
+
+test "background paths follow geometry across reordered groups and release stale entries" {
+    const equal = BackgroundPaths.lookupEqual() orelse {
+        try std.testing.expect(gtk.getMinorVersion() < 22);
+        return error.SkipZigTest;
+    };
+    const S = struct {
+        fn path(x: f32, radius: f32) *gsk.Path {
+            const b = gsk.PathBuilder.new();
+            const bounds: graphene.Rect = .{ .f_origin = .{ .f_x = x, .f_y = 0 }, .f_size = .{ .f_width = 90, .f_height = 20 } };
+            var rect: gsk.RoundedRect = undefined;
+            _ = rect.initFromRect(&bounds, radius);
+            b.addRoundedRect(&rect);
+            return b.freeToPath();
+        }
+    };
+    var prev: BackgroundPaths = .{};
+    defer prev.clear();
+    const a = S.path(0, 3);
+    const b = S.path(100, 3);
+    prev.paths[0] = a;
+    prev.paths[1] = b;
+    prev.paths[2] = S.path(200, 3);
+    prev.len = 3;
+    const moved = prev.reuse(S.path(0.5, 3), equal);
+    defer moved.unref();
+    const rounded = prev.reuse(S.path(0, 4), equal);
+    defer rounded.unref();
+    try std.testing.expectEqual(3, prev.len);
+    const reused = prev.reuse(S.path(100, 3), equal);
+    defer reused.unref();
+    try std.testing.expect(reused == b);
+    const first = prev.reuse(S.path(0, 3), equal);
+    defer first.unref();
+    try std.testing.expect(first == a);
+    try std.testing.expectEqual(1, prev.len);
+    prev.clear();
+    try std.testing.expectEqual(0, prev.len);
+    const same = S.path(100, 3);
+    defer same.unref();
+    try std.testing.expect(equal(same, reused) != 0);
+}
+
 /// The Rex key mode the client is in, such as "resize", or empty. Keys go to its bindings.
 pub var key_mode: [32]u8 = undefined;
 pub var key_mode_len: usize = 0;
@@ -789,6 +866,8 @@ pub const TermView = struct {
     rows_cache: std.ArrayList(RowCache) = .empty,
     /// The drawings of the frame before, which a row that only moved takes its drawing from.
     rows_prev: std.ArrayList(RowCache) = .empty,
+    backgrounds: BackgroundPaths = .{},
+    path_equal: ?BackgroundPaths.Equal = null,
     layout: ?*pango.Layout = null,
     /// The letter spacing the layout was given, in pixels.
     spacing: f64 = 0,
@@ -937,6 +1016,7 @@ pub const TermView = struct {
         const canvas = Canvas.new();
         v.* = .{
             .canvas = canvas,
+            .path_equal = BackgroundPaths.lookupEqual(),
             .server = server,
             .session_id = try gpa.dupe(u8, session_id),
             .block_id = try gpa.dupe(u8, block_id),
@@ -1429,6 +1509,7 @@ pub const TermView = struct {
 
     /// Forgets every row's drawing, such as when the font changes.
     pub fn dropRows(v: *TermView) void {
+        v.backgrounds.clear();
         for (v.rows_cache.items) |e| if (e.node) |n| n.unref();
         v.rows_cache.clearRetainingCapacity();
         for (v.rows_prev.items) |e| if (e.node) |n| n.unref();
@@ -3547,9 +3628,9 @@ fn drawBlocks(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f6
     }
 }
 
-fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f64, from: usize, rows: usize, h: f64) void {
+fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f64, from: usize, rows: usize, h: f64, cache: ?*BackgroundPaths) void {
     const Shape = struct { color: u32, builder: *gsk.PathBuilder };
-    var shapes: [24]Shape = undefined;
+    var shapes: [BackgroundPaths.limit]Shape = undefined;
     var n_shapes: usize = 0;
     const rounded = settings.current.rounded_selection;
     const radius: f64 = @min(settings.current.selection_radius, v.cell_h / 2);
@@ -3618,11 +3699,20 @@ fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, to
             shape.builder.addRoundedRect(&rr);
         }
     }
+    var next: BackgroundPaths = .{};
     for (shapes[0..n_shapes]) |sh| {
-        const path = sh.builder.freeToPath();
-        defer path.unref();
-        const c = rgba(sh.color, 1);
-        sn.appendFill(path, .winding, &c);
+        var path = sh.builder.freeToPath();
+        if (cache) |prev| {
+            path = prev.reuse(path, v.path_equal.?);
+            next.paths[next.len] = path;
+            next.len += 1;
+        }
+        sn.appendFill(path, .winding, &rgba(sh.color, 1));
+        if (cache == null) path.unref();
+    }
+    if (cache) |prev| {
+        prev.clear();
+        prev.* = next;
     }
     if (!rounded) return;
     // The corners inside the selection's outline, where one line of it reaches further than
@@ -3866,7 +3956,9 @@ fn renderFrame(v: *TermView, t: *term_mod.Term) void {
 }
 
 fn drawGrid(v: *TermView, sn: *gtk.Snapshot, t: *term_mod.Term, f: *const term_mod.Frame, f_font: Font, frac: f64, h: f64) void {
-    drawBackgrounds(v, sn, f, pad_y + frac, 0, f.rows, h);
+    // Only the main grid owns the cache. The two partial rows drawn while scrolling
+    // must not displace its paths.
+    drawBackgrounds(v, sn, f, pad_y + frac, 0, f.rows, h, if (v.path_equal != null) &v.backgrounds else null);
     drawImages(v, sn, t, false, frac);
     drawBlocks(v, sn, f, pad_y + frac, 0, f.rows, h);
     var y: usize = 0;
@@ -3946,7 +4038,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
     if (in_history and rows_up < max_up and pad_y + frac > 0.01) {
         t.scroll(-1);
         _ = t.render(true);
-        drawBackgrounds(v, sn, &t.frame, pad_y + frac - v.cell_h, 0, 1, h);
+        drawBackgrounds(v, sn, &t.frame, pad_y + frac - v.cell_h, 0, 1, h, null);
         drawBlocks(v, sn, &t.frame, pad_y + frac - v.cell_h, 0, 1, h);
         placeRow(sn, rowNode(v, t.frame.rows, &t.frame, 0, f_font), pad_y + frac - v.cell_h);
         t.scroll(1);
@@ -3960,7 +4052,7 @@ pub fn snapshotTermImpl(v: *TermView, sn: *gtk.Snapshot) void {
         _ = t.render(true);
         if (t.frame.rows == rows) {
             const first_top = below_top - @as(f64, @floatFromInt(rows - 1)) * v.cell_h;
-            drawBackgrounds(v, sn, &t.frame, first_top, rows - 1, rows, h);
+            drawBackgrounds(v, sn, &t.frame, first_top, rows - 1, rows, h, null);
             drawBlocks(v, sn, &t.frame, first_top, rows - 1, rows, h);
             placeRow(sn, rowNode(v, rows + 1, &t.frame, rows - 1, f_font), below_top);
         }
