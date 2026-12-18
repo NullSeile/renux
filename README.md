@@ -163,11 +163,16 @@ even while the board is closed. It checks the worktree the command used, includi
 worktrees, with your signed-in GitHub CLI (`gh`). It doesn’t install hooks, read terminal
 output or save command lines.
 
-A card links to a PR only when one open PR on GitHub.com matches the observed branch and
-commit. Click the number or press `p` to open it. Renux follows that PR through review and
-closure. Activity before tracking started, very short commands, remote panes and ambiguous
-matches can leave a card without a link. Turning off tracking or the board clears the
-in-memory links. Lookups resume with new activity, not from the shell’s checkout.
+For Git activity, Renux looks for one open PR on GitHub.com matching the observed
+branch and commit. For `gh pr create` with both `--head` and `--base`, Renux can match
+those branches even in a temporary checkout. It requires a GitHub.com `origin` matching
+any `--repo` flag, and skips forks, ambiguous matches and repositories with more than
+30 open PRs for this kind of lookup.
+
+If Renux missed a PR, copy its `https://github.com/owner/repo/pull/123` URL, select
+the local agent’s card and press `Shift+P`. Renux verifies the PR before replacing a
+link. Click the number or press `p` to open it. Links follow the PR through review and
+closure. They’re kept in memory and cleared when tracking or the board is disabled.
 
 In the overview, the arrow keys or `h` `j` `k` `l` move between tabs, Enter goes to one and
 Escape goes back. `x` closes the tab the ring is on, `c` opens a new tab in its session and

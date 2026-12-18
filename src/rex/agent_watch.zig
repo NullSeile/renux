@@ -11,7 +11,24 @@ const max_children = 64;
 
 pub const Root = struct { pid: i32, token: u64 };
 pub const Kind = enum { commit, push, create, refresh };
-pub const Notify = *const fn (*anyopaque, u64, []const u8, Kind) void;
+pub const Explicit = struct { repo: ?[]const u8, branch: []const u8, base: []const u8 };
+pub const Notify = *const fn (*anyopaque, u64, []const u8, Kind, ?Explicit) void;
+
+// Only the repo and branch names survive the scan. The idle owns its copy, and the
+// callback borrows slices into it, even if gh has already exited.
+const Selectors = struct {
+    repo: [141]u8 = @splat(0),
+    head: [256]u8 = @splat(0),
+    base: [256]u8 = @splat(0),
+    repo_len: usize = 0,
+    head_len: usize = 0,
+    base_len: usize = 0,
+
+    fn explicit(s: *const Selectors) ?Explicit {
+        if (s.base_len == 0) return null;
+        return .{ .repo = if (s.repo_len == 0) null else s.repo[0..s.repo_len], .branch = s.head[0..s.head_len], .base = s.base[0..s.base_len] };
+    }
+};
 
 // An open /proc/<pid> directory never follows a recycled PID.
 const Pin = struct { root: Root, fd: i32 };
@@ -93,12 +110,12 @@ pub const Watch = struct {
         gpa.destroy(w);
     }
 
-    const Notice = struct { watch: *Watch, root: Root, path: []u8, kind: Kind };
+    const Notice = struct { watch: *Watch, root: Root, path: []u8, kind: Kind, selectors: Selectors };
 
-    fn post(w: *Watch, root: Root, path: []const u8, kind: Kind) void {
+    fn post(w: *Watch, root: Root, path: []const u8, kind: Kind, selectors: Selectors) void {
         if (w.refs.load(.monotonic) >= max_children + 2) return;
         const n = gpa.create(Notice) catch return;
-        n.* = .{ .watch = w, .root = root, .path = gpa.dupe(u8, path) catch return gpa.destroy(n), .kind = kind };
+        n.* = .{ .watch = w, .root = root, .path = gpa.dupe(u8, path) catch return gpa.destroy(n), .kind = kind, .selectors = selectors };
         _ = w.refs.fetchAdd(1, .monotonic);
         _ = glib.idleAdd(&deliver, n);
     }
@@ -111,7 +128,7 @@ pub const Watch = struct {
         defer gpa.free(n.path);
         if (!w.closed) for (w.pins[0..w.count]) |p| {
             if (std.meta.eql(p.root, n.root)) {
-                w.notify(w.ctx, n.root.token, n.path, n.kind);
+                w.notify(w.ctx, n.root.token, n.path, n.kind, n.selectors.explicit());
                 break;
             }
         };
@@ -271,7 +288,7 @@ const Worker = struct {
         if (!c.alive() or !canWrite(proc, c.pid)) return;
         if (!std.mem.eql(u8, c.path, worktree(proc, &cwd) orelse return)) return;
         c.sent = true;
-        s.watch.post(c.root, c.path, .commit);
+        s.watch.post(c.root, c.path, .commit, .{});
     }
 
     // Tools can be launched by a non-main thread, often through an intermediate shell.
@@ -338,13 +355,16 @@ const Worker = struct {
             if (cmd.kind != .commit and !std.mem.eql(u8, want, worktree(proc, &cwd) orelse return)) return;
             break :blk want;
         } else worktree(proc, &cwd) orelse return;
-        const kind = activityKind(fd, cmd.kind, path) orelse return;
+        var selectors: Selectors = .{};
+        const kind = activityKind(fd, cmd.kind, path, &selectors) orelse return;
+        // An exiting process also returns EOF. Don't accept a partial flag list as complete.
+        if (!git and !std.mem.eql(u8, link(proc, "exe", &exe) orelse return, s.gh)) return;
         s.active.ensureUnusedCapacity(gpa, 1) catch return;
         const copy = gpa.dupe(u8, path) catch return;
         const wd = if (cmd.kind == .commit) watchLog(s.events, path) orelse return gpa.free(copy) else -1;
         keep = true;
         s.active.appendAssumeCapacity(.{ .root = root, .pid = pid, .pidfd = pidfd, .log = wd, .path = copy });
-        if (kind != .commit) s.watch.post(root, path, kind);
+        if (kind != .commit) s.watch.post(root, path, kind, selectors);
     }
 };
 
@@ -447,9 +467,31 @@ fn skipValue(fd: i32) bool {
     return false;
 }
 
-// Only unambiguous operations on this checkout. In particular, pushing another
-// ref, deleting one, or specifying a different gh head/repository must not count.
-fn activityKind(fd: i32, kind: Kind, root: []const u8) ?Kind {
+fn validRepo(repo: []const u8) bool {
+    const slash = std.mem.indexOfScalar(u8, repo, '/') orelse return false;
+    const owner = repo[0..slash];
+    const name = repo[slash + 1 ..];
+    if (owner.len == 0 or owner.len > 39 or owner[0] == '-' or owner[owner.len - 1] == '-') return false;
+    if (name.len == 0 or name.len > 100 or name[0] == '-' or oneOf(name, &.{ ".", ".." })) return false;
+    for (owner) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return false;
+    for (name) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-._", c) == null) return false;
+    return std.mem.indexOf(u8, owner, "--") == null;
+}
+
+fn validHead(head: []const u8) bool {
+    if (head.len == 0 or head[0] == '-' or head[head.len - 1] == '.' or std.mem.eql(u8, head, "HEAD")) return false;
+    if (std.mem.startsWith(u8, head, "refs/") or std.mem.indexOf(u8, head, "..") != null) return false;
+    for (head) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.indexOfScalar(u8, "-._/+", c) == null) return false;
+    var parts = std.mem.splitScalar(u8, head, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or part[0] == '.' or std.mem.endsWith(u8, part, ".lock")) return false;
+    }
+    return true;
+}
+
+// Only a validated gh head can override the observed checkout. Pushing a different
+// ref or deleting one is still not a signal for this checkout.
+fn activityKind(fd: i32, kind: Kind, root: []const u8, selectors: *Selectors) ?Kind {
     if (kind == .commit) return .commit;
     var remote = false;
     var pushed = false;
@@ -458,14 +500,44 @@ fn activityKind(fd: i32, kind: Kind, root: []const u8) ?Kind {
         const n = linux.read(fd, &word, 1);
         // A bare `git push` can send any branch configured for the remote. It can
         // prompt another check of an observed commit, not establish a new one.
-        if (n == 0) return if (kind == .push and !pushed) .refresh else kind;
+        if (n == 0) {
+            if (selectors.repo_len != 0 and selectors.head_len == 0) return null;
+            // Without a local commit, don't assume which base an existing PR should target.
+            if (selectors.head_len != 0 and selectors.base_len == 0) return null;
+            return if (kind == .push and !pushed) .refresh else kind;
+        }
         if (n != 1 or word[0] == 0) return null;
         if (word[0] == '-') {
-            const rest = arg(fd, word[1..32]) orelse return null;
-            const flag = word[0 .. rest.len + 1];
+            // Stop at '=' before deciding whether we should read an inline value.
+            const flag = for (word[1..32], 1..) |*b, i| {
+                if (linux.read(fd, @ptrCast(b), 1) != 1) return null;
+                if (b.* == 0 or b.* == '=') break word[0..i];
+            } else return null;
+            if (kind == .create and oneOf(flag, &.{ "-R", "--repo" })) {
+                if (selectors.repo_len != 0) return null;
+                const repo = arg(fd, &selectors.repo) orelse return null;
+                if (!validRepo(repo)) return null;
+                selectors.repo_len = repo.len;
+                continue;
+            }
+            if (kind == .create and oneOf(flag, &.{ "-H", "--head" })) {
+                if (selectors.head_len != 0) return null;
+                const head = arg(fd, &selectors.head) orelse return null;
+                if (!validHead(head)) return null;
+                selectors.head_len = head.len;
+                continue;
+            }
+            if (kind == .create and oneOf(flag, &.{ "-B", "--base" })) {
+                if (selectors.base_len != 0) return null;
+                const base = arg(fd, &selectors.base) orelse return null;
+                if (!validHead(base)) return null;
+                selectors.base_len = base.len;
+                continue;
+            }
+            if (word[flag.len] == '=') return null;
             if (kind == .create) {
                 if (oneOf(flag, &.{ "-f", "--fill", "--fill-first", "--fill-verbose", "-d", "--draft" })) continue;
-                if (!oneOf(flag, &.{ "-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-l", "--label", "-r", "--reviewer", "-a", "--assignee" }) or !skipValue(fd)) return null;
+                if (!oneOf(flag, &.{ "-t", "--title", "-b", "--body", "-F", "--body-file", "-l", "--label", "-r", "--reviewer", "-a", "--assignee" }) or !skipValue(fd)) return null;
             } else if (!oneOf(flag, &.{ "-u", "--set-upstream", "-q", "--quiet", "-f", "--force", "--force-with-lease", "--no-verify", "--porcelain", "-v", "--verbose" })) return null;
         } else if (kind != .push or pushed) {
             return null;
@@ -569,10 +641,18 @@ test "agent watch ignores read-only verbs, overrides, previews and truncated arg
         .{ .text = "git\x00push\x00origin\x00--dry-run\x00" },
         .{ .text = "gh\x00pr\x00create\x00--title\x00Test\x00--body-file\x00-\x00", .kind = .create },
         .{ .text = "gh\x00pr\x00create\x00--fill\x00--repo\x00x/y\x00" },
-        .{ .text = "gh\x00pr\x00create\x00--title\x00Test\x00--head\x00other\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--title\x00Test\x00--head\x00owner:other\x00" },
         .{ .text = "git\x00push\x00--dry-run\x00" },
         .{ .text = "git\x00push\x00--dry-r" },
-        .{ .text = "gh\x00pr\x00create\x00--head=other\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=other\x00--dry-run\x00" },
+        .{ .text = "gh\x00pr\x00create\x00-R\x00evil.host/x/y\x00-H\x00other\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=first\x00-H\x00second\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--repo=x/y\x00-R\x00x/y\x00-H\x00other\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=../bad\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=good\x00--unknown\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=good\x00" },
+        .{ .text = "gh\x00pr\x00create\x00--head=good\x00--base=main\x00-B\x00other\x00" },
         .{ .text = "gh\x00pr\x00create\x00--help\x00" },
         .{ .text = "git\x00status\x00commit\x00" },
         .{ .text = "gh\x00pr\x00view\x00" },
@@ -586,10 +666,33 @@ test "agent watch ignores read-only verbs, overrides, previews and truncated arg
         _ = linux.lseek(fd, 0, 0);
         var dir: Path = undefined;
         const cmd = command(fd, case.text[1] == 'i', &dir);
-        try std.testing.expectEqual(case.kind, if (cmd) |c| activityKind(fd, c.kind, "/nonexistent") else null);
+        var selectors: Selectors = .{};
+        try std.testing.expectEqual(case.kind, if (cmd) |c| activityKind(fd, c.kind, "/nonexistent", &selectors) else null);
     }
     try std.testing.expectEqual(@as(?i32, 123), parentPid("452 (agent (tool)) S 123 5 123"));
     try std.testing.expect(parentPid("452 (agent) S") == null);
+}
+
+test "agent watch preserves only explicit gh create targets, independent of checkout HEAD" {
+    if (!supported) return error.SkipZigTest;
+    const Case = struct { args: []const u8, repo: ?[]const u8 = "zenodea/renux" };
+    for ([_]Case{
+        .{ .args = "--repo\x00zenodea/renux\x00--base\x00main\x00--head\x00feat/task\x00--title\x00private\x00--body-file\x00-\x00" },
+        .{ .args = "-H\x00feat/task\x00-R\x00zenodea/renux\x00-B\x00main\x00" },
+        .{ .args = "--repo=zenodea/renux\x00--head=feat/task\x00--base=main\x00" },
+        .{ .args = "--head\x00feat/task\x00--base=main\x00", .repo = null },
+    }) |case| {
+        const fd = asFd(linux.memfd_create("agent-watch-test", linux.MFD.CLOEXEC)) orelse return error.SkipZigTest;
+        defer _ = linux.close(fd);
+        try std.testing.expectEqual(case.args.len, linux.write(fd, case.args.ptr, case.args.len));
+        _ = linux.lseek(fd, 0, 0);
+        var selectors: Selectors = .{};
+        try std.testing.expectEqual(Kind.create, activityKind(fd, .create, "/nonexistent", &selectors).?);
+        const target = selectors.explicit().?;
+        try std.testing.expectEqualStrings("feat/task", target.branch);
+        try std.testing.expectEqualStrings("main", target.base);
+        if (case.repo) |repo| try std.testing.expectEqualStrings(repo, target.repo.?) else try std.testing.expect(target.repo == null);
+    }
 }
 
 test "agent watch ignores concurrent reflog writes while Git waits on an editor" {
@@ -611,7 +714,7 @@ test "agent watch ignores concurrent reflog writes while Git waits on an editor"
 test "agent watch won't deliver to a replaced root or a destroyed owner" {
     if (!supported) return error.SkipZigTest;
     const Test = struct {
-        fn notified(ctx: *anyopaque, _: u64, _: []const u8, _: Kind) void {
+        fn notified(ctx: *anyopaque, _: u64, _: []const u8, _: Kind, _: ?Explicit) void {
             const called: *bool = @ptrCast(ctx);
             called.* = true;
         }
@@ -620,12 +723,12 @@ test "agent watch won't deliver to a replaced root or a destroyed owner" {
     const watch = Watch.create(&called, &Test.notified) orelse return error.SkipZigTest;
     const root = Root{ .pid = linux.getpid(), .token = 1 };
     watch.setRoots(&.{root});
-    watch.post(root, "/test", .commit);
+    watch.post(root, "/test", .commit, .{});
     watch.setRoots(&.{});
     _ = glib.MainContext.default().iteration(0);
     try std.testing.expect(!called);
     watch.setRoots(&.{root});
-    watch.post(root, "/test", .push);
+    watch.post(root, "/test", .push, .{});
     watch.destroy();
     _ = glib.MainContext.default().iteration(0);
     try std.testing.expect(!called);

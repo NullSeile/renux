@@ -1,5 +1,5 @@
-//! Local agent activity outlives the board's cards. Rex supplies the process roots; only
-//! an observed Git operation starts a lookup, never opening the board or reading a pane.
+//! Links outlive the board's cards. Use observed commands or an explicitly supplied
+//! PR URL, never the pane's screen or its launch directory.
 const std = @import("std");
 const glib = @import("glib");
 const App = @import("app.zig").App;
@@ -16,14 +16,17 @@ const Agent = struct {
     root: watch.Root,
     seen: bool = true,
     work: ?*Work = null,
+    // A new explicit target must verify before it replaces a good link.
+    pending: ?*Work = null,
 
     fn release(a: Agent) void {
+        if (a.pending) |w| w.retire();
         if (a.work) |w| w.retire();
         gpa.free(a.block);
     }
 };
 
-pub const Match = struct { path: [:0]const u8, pull: github.Pull };
+pub const Match = struct { path: ?[:0]const u8, pull: github.Pull };
 
 pub const Tracker = struct {
     agents: std.ArrayList(Agent) = .empty,
@@ -103,16 +106,50 @@ pub const Tracker = struct {
         for (t.agents.items) |a| {
             if (a.host != host or !std.mem.eql(u8, a.block, block)) continue;
             const w = a.work orelse return null;
-            return .{ .path = w.path, .pull = (w.pull orelse return null).value };
+            // An explicit --head or pasted link need not belong to the local checkout.
+            return .{ .path = if (w.named == null) w.path else null, .pull = (w.pull orelse return null).value };
         }
         return null;
     }
 
-    fn activity(ctx: *anyopaque, token: u64, path: []const u8, kind: watch.Kind) void {
+    pub fn tokenFor(t: *const Tracker, host: usize, block: []const u8) ?u64 {
+        for (t.agents.items) |a| {
+            if (a.host == host and std.mem.eql(u8, a.block, block)) return a.root.token;
+        }
+        return null;
+    }
+
+    pub fn paste(t: *Tracker, token: u64, text: []const u8) void {
+        for (t.agents.items) |*a| {
+            if (a.root.token != token) continue;
+            const url = github.parseUrl(text) orelse return t.owner().toast("Copy a GitHub pull request URL, then press Shift+P");
+            return t.checkNamed(a, "", .{ .repo = url.repo }, url.number);
+        }
+    }
+
+    fn checkNamed(t: *Tracker, a: *Agent, path: []const u8, target: github.Target, number: ?u64) void {
+        const w = Work.create(t, path) orelse return;
+        const mem = w.arena.allocator();
+        const repo = if (target.repo) |r| mem.dupe(u8, r) catch return w.retire() else null;
+        w.named = .{
+            .repo = repo,
+            .branch = mem.dupe(u8, target.branch) catch return w.retire(),
+            .base = if (target.base) |base| mem.dupe(u8, base) catch return w.retire() else null,
+        };
+        w.number = number;
+        if (a.pending) |old| old.retire();
+        a.pending = w;
+        t.pump();
+    }
+
+    fn activity(ctx: *anyopaque, token: u64, path: []const u8, kind: watch.Kind, explicit: ?watch.Explicit) void {
         const t: *Tracker = @ptrCast(@alignCast(ctx));
         if (!validPath(path)) return;
         for (t.agents.items) |*a| {
             if (a.root.token != token) continue;
+            if (explicit) |e| {
+                if (e.branch.len != 0) return t.checkNamed(a, path, .{ .repo = e.repo, .branch = e.branch, .base = e.base }, null);
+            }
             if (kind == .refresh) {
                 const w = a.work orelse return;
                 if (w.head == null or !std.mem.eql(u8, w.path, path)) return;
@@ -120,11 +157,13 @@ pub const Tracker = struct {
                 w.tries = 0;
                 return t.pump();
             }
-            const copy = gpa.dupeSentinel(u8, path, 0) catch return;
-            const w = gpa.create(Work) catch return gpa.free(copy);
-            w.* = .{ .tracker = t, .path = copy };
+            const w = Work.create(t, path) orelse return;
+            if (explicit) |e| w.base = w.arena.allocator().dupe(u8, e.base) catch return w.retire();
+            if (a.pending) |old| old.retire();
+            a.pending = null;
             if (a.work) |old| {
-                if (std.mem.eql(u8, old.path, path)) {
+                // An explicit base can target a different PR from the same checkout.
+                if (w.base == null and old.named == null and std.mem.eql(u8, old.path, path)) {
                     w.pull = old.pull;
                     old.pull = null;
                 }
@@ -137,9 +176,12 @@ pub const Tracker = struct {
         }
     }
 
+    fn owner(t: *Tracker) *App {
+        return @fieldParentPtr("agent_tracker", t);
+    }
+
     fn changed(t: *Tracker) void {
-        const app: *App = @fieldParentPtr("agent_tracker", t);
-        app.board.changed();
+        t.owner().board.changed();
     }
 
     /// Sleep until the next retry. In-flight commands wake the queue on completion.
@@ -148,14 +190,16 @@ pub const Tracker = struct {
         t.clock = 0;
         const now = glib.getMonotonicTime();
         var next: i64 = std.math.maxInt(i64);
-        for (t.agents.items) |a| {
-            if (t.running >= 4) break;
-            const w = a.work orelse continue;
-            if (w.busy) continue;
-            if (now >= w.due and w.start(now)) {
-                w.busy = true;
-                t.running += 1;
-            } else next = @min(next, w.due);
+        queue: for (t.agents.items) |a| {
+            for ([_]?*Work{ a.pending, a.work }) |job| {
+                if (t.running >= 4) break :queue;
+                const w = job orelse continue;
+                if (w.busy) continue;
+                if (now >= w.due and w.start(now)) {
+                    w.busy = true;
+                    t.running += 1;
+                } else next = @min(next, w.due);
+            }
         }
         if (next != std.math.maxInt(i64)) {
             const ms = @max(1, @divTrunc(next - now, std.time.us_per_ms));
@@ -189,34 +233,71 @@ fn parseHead(text: []const u8) ?github.Target {
 /// checkout supersedes it, or tracking is turned off while gh is still answering.
 const Work = struct {
     tracker: *Tracker,
-    path: [:0]u8,
-    head: ?[]u8 = null,
+    arena: std.heap.ArenaAllocator = .init(gpa),
+    path: [:0]const u8,
+    head: ?[]const u8 = null,
+    base: ?[]const u8 = null,
+    named: ?github.Target = null,
+    number: ?u64 = null,
     pull: ?std.json.Parsed(github.Pull) = null,
     busy: bool = false,
     retired: bool = false,
     due: i64 = 0,
     tries: u8 = 0,
 
+    fn create(t: *Tracker, path: []const u8) ?*Work {
+        const w = gpa.create(Work) catch return null;
+        w.* = .{ .tracker = t, .path = "" };
+        w.path = w.arena.allocator().dupeSentinel(u8, path, 0) catch {
+            w.retire();
+            return null;
+        };
+        return w;
+    }
+
     fn retire(w: *Work) void {
         w.retired = true;
         if (w.busy) return;
-        if (w.head) |text| gpa.free(text);
         if (w.pull) |p| p.deinit();
-        gpa.free(w.path);
+        w.arena.deinit();
         gpa.destroy(w);
     }
 
     fn start(w: *Work, now: i64) bool {
-        const text = w.head orelse {
+        if (w.path.len != 0 and w.head == null) {
             w.due = std.math.maxInt(i64);
+            if (w.named != null) return proc.runInRepo(w.path, &.{ "git", "remote", "get-url", "origin" }, w, originDone);
             return proc.runInRepo(w.path, &.{ "git", "rev-parse", "HEAD", "--symbolic-full-name", "HEAD" }, w, gitDone);
-        };
+        }
         // A push can precede PR creation. Retry quickly at first, then back off.
         const delays = [_]i64{ 5, 20, 60, 300 };
         const wait = if (w.pull != null) 120 else delays[@min(w.tries, delays.len - 1)];
         w.due = now + wait * std.time.us_per_s;
         w.tries +|= 1;
-        return github.lookup(w.path, parseHead(text).?, if (w.pull) |p| p.value.number else null, w, pullDone);
+        var target = w.named orelse parseHead(w.head.?).?;
+        if (w.base) |base| target.base = base;
+        // Explicit repo lookups must not depend on a temporary worktree surviving.
+        const path = if (target.repo == null) w.path else null;
+        const number = if (w.pull) |p| p.value.number else w.number;
+        if (github.lookup(path, target, number, w, pullDone)) return true;
+        w.failed();
+        return false;
+    }
+
+    fn failed(w: *Work) void {
+        if (w.retired or w.pull != null or w.named == null) return;
+        if (w.number != null or w.tries >= 4) w.due = std.math.maxInt(i64);
+        if (w.number != null) w.tracker.owner().toast("Couldn’t verify that PR. Check the URL and gh sign-in.");
+    }
+
+    fn originDone(ctx: ?*anyopaque, output: ?[]const u8) void {
+        const w: *Work = @ptrCast(@alignCast(ctx.?));
+        defer w.finish();
+        if (w.retired) return;
+        const repo = github.originRepo(output orelse return, w.named.?.repo) orelse return;
+        w.named.?.repo = w.arena.allocator().dupe(u8, repo) catch return;
+        w.path = "";
+        w.due = 0;
     }
 
     fn gitDone(ctx: ?*anyopaque, output: ?[]const u8) void {
@@ -228,7 +309,7 @@ const Work = struct {
             // A local commit may not have been pushed yet. Keep an open PR on the same
             // branch, but don't let a reused branch inherit an old closed PR.
             if (target == null or !std.mem.eql(u8, p.value.headRefName, target.?.branch) or
-                (p.value.state != .OPEN and !std.mem.eql(u8, p.value.headRefOid, target.?.oid)))
+                (p.value.state != .OPEN and !std.mem.eql(u8, p.value.headRefOid, target.?.oid.?)))
             {
                 p.deinit();
                 w.pull = null;
@@ -236,15 +317,25 @@ const Work = struct {
             }
         }
         if (target == null) return;
-        w.head = gpa.dupe(u8, output.?) catch return;
+        w.head = w.arena.allocator().dupe(u8, output.?) catch return;
         w.due = 0;
     }
 
     fn pullDone(ctx: *anyopaque, result: ?std.json.Parsed(github.Pull)) void {
         const w: *Work = @ptrCast(@alignCast(ctx));
         defer w.finish();
-        const p = result orelse return;
+        const p = result orelse return w.failed();
         if (w.retired or (w.pull != null and !std.ascii.eqlIgnoreCase(w.pull.?.value.url, p.value.url))) return p.deinit();
+        if (w.named != null and w.pull == null) {
+            for (w.tracker.agents.items) |*a| {
+                if (a.pending != w) continue;
+                if (a.work) |old| old.retire();
+                a.pending = null;
+                a.work = w;
+                if (w.number != null) w.tracker.owner().toast("Pull request linked");
+                break;
+            } else return p.deinit();
+        }
         if (w.pull) |old| old.deinit();
         w.pull = p;
         w.due = if (p.value.state == .OPEN) glib.getMonotonicTime() + 120 * std.time.us_per_s else std.math.maxInt(i64);
@@ -264,7 +355,7 @@ test "only a named branch and a complete commit identify the observed work" {
     const oid = "0123456789012345678901234567890123456789";
     const target = parseHead(oid ++ "\nrefs/heads/feat/feed\n").?;
     try std.testing.expectEqualStrings("feat/feed", target.branch);
-    try std.testing.expectEqualStrings(oid, target.oid);
+    try std.testing.expectEqualStrings(oid, target.oid.?);
     try std.testing.expect(parseHead(oid ++ "\nHEAD\n") == null);
     try std.testing.expect(parseHead(oid ++ "\nrefs/heads/a\nextra\n") == null);
     try std.testing.expect(parseHead("123\nrefs/heads/main\n") == null);
@@ -297,7 +388,7 @@ test "only live local agents are followed, independently of status and board vis
     defer t.stop();
     try std.testing.expect(t.collect(&app));
     const token = t.agents.items[0].root.token;
-    Tracker.activity(t, token, "/repo", .refresh);
+    Tracker.activity(t, token, "/repo", .refresh, null);
     try std.testing.expect(t.agents.items[0].work == null and t.running == 0);
     const info = server.blockInfo("b").?;
     info.status = .done;
@@ -324,8 +415,8 @@ test "only live local agents are followed, independently of status and board vis
 
 test "stopping drops the agent and disconnects a pending discovery" {
     var t: Tracker = .{ .running = 1 };
-    const w = try gpa.create(Work);
-    w.* = .{ .tracker = &t, .path = try gpa.dupeSentinel(u8, "/test", 0), .busy = true };
+    const w = Work.create(&t, "/test") orelse return error.OutOfMemory;
+    w.busy = true;
     try t.agents.append(gpa, .{ .host = 1, .block = try gpa.dupe(u8, "block"), .root = .{ .pid = 2, .token = 1 }, .work = w });
     t.stop();
     try std.testing.expect(w.retired and t.match(1, "block") == null);

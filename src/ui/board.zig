@@ -7,6 +7,8 @@ const gtk = @import("gtk");
 const gobject = @import("gobject");
 const glib = @import("glib");
 const gdk = @import("gdk");
+const gio = @import("gio");
+const github = @import("../rex/agent_pull.zig");
 const graphene = @import("graphene");
 const wayland = @import("../platform/wayland.zig");
 const app_mod = @import("../app/app.zig");
@@ -534,7 +536,7 @@ pub const Board = struct {
 
     /// A key while the board is open, which the window hears first: h and l change column, j and k move within one, Ctrl+D
     /// and Ctrl+U jump, g and G go to a column's ends, Enter goes to the card's pane, z
-    /// folds a group, p opens its PR and Escape goes back to the panes.
+    /// folds a group, p opens its PR, Shift+P links a copied PR, and Escape goes back to the panes.
     pub fn handleKey(b: *Board, keyval: c_uint, mods: u4) bool {
         if (!b.shown()) return false;
         var buf: [256]*Card = undefined;
@@ -551,6 +553,16 @@ pub const Board = struct {
             return true;
         }
         if (mods & ~@as(u4, keys.shift) != 0) return false;
+        if (mods == keys.shift and (keyval == 'P' or keyval == 'p')) {
+            const c = at orelse return false;
+            if (!settings.trackAgentPulls() or c.host.remote()) return false;
+            if (b.app.agent_tracker.tokenFor(c.host.serial, c.block_id)) |token| {
+                const req = gpa.create(PastePull) catch return true;
+                req.* = .{ .board = b, .token = token };
+                b.page.getClipboard().readTextAsync(null, &PastePull.received, req);
+            } else b.app.toast("Select a running local agent to link a pull request");
+            return true;
+        }
         switch (keyval) {
             'j', 0xff54 => b.step(in, index, 1),
             'k', 0xff52 => b.step(in, index, -1),
@@ -567,7 +579,11 @@ pub const Board = struct {
             },
             'p' => {
                 const c = at orelse return false;
-                if (c.pr.as(gtk.Widget).getVisible() == 0) return false;
+                if (c.pr.as(gtk.Widget).getVisible() == 0) {
+                    if (!settings.trackAgentPulls() or c.host.remote()) return false;
+                    b.app.toast("Copy a GitHub pull request URL, then press Shift+P to link it");
+                    return true;
+                }
                 if (c.leader == null) return c.pr.as(gtk.Widget).activate() != 0;
                 // A child row's full card (and its link button) is not attached to the window.
                 const launcher = gtk.UriLauncher.new(c.pr.getUri());
@@ -579,6 +595,22 @@ pub const Board = struct {
         }
         return true;
     }
+
+    // The card may disappear or the pane may have a new agent before the clipboard replies.
+    const PastePull = struct {
+        board: *Board,
+        token: u64,
+
+        fn received(source: ?*gobject.Object, result: *gio.AsyncResult, data: ?*anyopaque) callconv(.c) void {
+            const req: *PastePull = @ptrCast(@alignCast(data.?));
+            defer gpa.destroy(req);
+            const clipboard: *gdk.Clipboard = @ptrCast(source orelse return);
+            const text = clipboard.readTextFinish(result, null);
+            defer if (text) |s| glib.free(s);
+            if (!req.board.shown() or !settings.trackAgentPulls()) return;
+            req.board.app.agent_tracker.paste(req.token, if (text) |s| std.mem.span(s) else "");
+        }
+    };
 
     /// Moves the keyboard `by` cards down its column, stopping at the ends.
     fn step(b: *Board, in: []*Card, index: ?usize, by: isize) void {
@@ -1115,7 +1147,8 @@ pub const Board = struct {
         var decoded: [4096]u8 = undefined;
         const path = if (tracked) |m| m.path else rex.Server.folderPath(&decoded, info.folder orelse "");
         c.folder = if (local and path != null) b.git.lookup(b, path.?) else null;
-        fillLocation(c, session_label, if (tracked) |m| m.path else info.folder, if (tracked) |m| m.pull else null);
+        const where = if (tracked) |m| m.path orelse github.parseUrl(m.pull.url).?.repo else info.folder;
+        fillLocation(c, session_label, where, if (tracked) |m| m.pull else null);
         c.session_label_len = @min(session_label.len, c.session_label.len);
         @memcpy(c.session_label[0..c.session_label_len], session_label[0..c.session_label_len]);
 
@@ -1149,11 +1182,11 @@ pub const Board = struct {
 
     /// Git details share the existing footer. Keep its session and path when there's nothing
     /// to show, including on remote hosts and while the first lookup is in flight.
-    fn fillLocation(c: *Card, session: []const u8, pwd: ?[]const u8, pull: ?@import("../rex/agent_pull.zig").Pull) void {
+    fn fillLocation(c: *Card, session: []const u8, pwd: ?[]const u8, pull: ?github.Pull) void {
         const st = &settings.current;
         const grouping = settings.boardGrouping();
         const repo = c.repo();
-        const project = if (st.board_projects and repo != null) repo.?.project else null;
+        const project = if (!st.board_projects) null else if (repo) |r| r.project else if (pull != null and c.folder == null) pwd else null;
         const checkout = if (repo) |r| r.branch else null;
         const other_branch = if (pull) |pr| !std.mem.eql(u8, checkout orelse "", pr.headRefName) else false;
         const branch = if (!st.board_branches) null else if (pull) |pr| pr.headRefName else checkout;
