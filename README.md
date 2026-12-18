@@ -128,6 +128,12 @@ The overview and the agent board are off until you switch them on in Settings, u
 Developer. The overview is in the command palette too, and has a button at the foot of the
 sidebar.
 
+Press your Rex prefix, then `u` (for example, Ctrl+A then U) to **mark a window as unread**.
+You can also use the command palette or choose **Mark as Unread** from a window's **•••**
+menu. The dot clears when you return to that window, choose **Mark as Read** or quit Renux.
+If the keys are already taken, bind `client.tab.mark_unread` in Settings → Shortcuts or
+in your Rex config.
+
 The sidebar's eye button shows only agents. Click an agent to focus its pane. As in the
 full sidebar, Ctrl-click picks a window, Shift-click picks a range, and dragging moves a
 window. Agents sharing a window are picked and moved together. With **Group spawned
