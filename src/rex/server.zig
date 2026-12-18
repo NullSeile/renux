@@ -1072,7 +1072,14 @@ pub const Server = struct {
         // A session whose last window just closed has nothing left in it, and goes too.
         const emptied = v.windows.len == 0 and if (s.views.get(v.session_id)) |old| old.windows.len > 0 else false;
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
-        if (entry.found_existing) entry.value_ptr.*.destroy();
+        if (entry.found_existing) {
+            const old = entry.value_ptr.*;
+            // Keep local reminders across layout changes, but not after a window closes.
+            for (old.windows) |w| if (w.unread) {
+                if (v.window(w.id)) |next| next.unread = true;
+            };
+            old.destroy();
+        }
         // The key points into the view, so replace it with the new one's.
         entry.key_ptr.* = v.session_id;
         entry.value_ptr.* = v;
@@ -1974,7 +1981,40 @@ pub const Server = struct {
             };
             out.append(a, .{ .keys = seq.items, .action = a.dupe(u8, sc.action) catch return, .args = if (sc.args.len > 0) a.dupe(u8, sc.args) catch null else null, .lua = lua }) catch return;
         }
+        s.addUnreadShortcut(&out);
         s.bindings = out.items;
+    }
+
+    fn addUnreadShortcut(s: *Server, out: *std.ArrayList(Binding)) void {
+        const a = s.overrides_arena.allocator();
+        const mine = @import("../settings/settings.zig").current.shortcuts.items;
+        const sameKey = @import("../terminal/keys.zig").sameKey;
+        const action = "client.tab.mark_unread";
+        // Empty recorded keys explicitly turn the shortcut off.
+        for (mine) |sc| if (eql(sc.action, action)) return;
+
+        // Rex sends sequences, not a prefix. Prefer the one used to open a tab.
+        var first: ?[]const u8 = null;
+        var tab: ?[]const u8 = null;
+        var ambiguous = false;
+        for (out.items) |b| {
+            if (eql(b.action, action)) return;
+            if (b.keys.len < 2) continue;
+            if (first == null) first = b.keys[0];
+            if (!sameKey(first.?, b.keys[0])) ambiguous = true;
+            if (eql(b.action, "client.tab.new")) {
+                if (tab != null and !sameKey(tab.?, b.keys[0])) return;
+                tab = b.keys[0];
+            }
+        }
+        const prefix = tab orelse if (ambiguous) return else first orelse return;
+        // Don't take over a key, including one that starts a longer sequence.
+        for (out.items) |b| {
+            if (b.keys.len == 0 or !sameKey(b.keys[0], prefix)) continue;
+            if (b.keys.len == 1 or sameKey(b.keys[1], "u")) return;
+        }
+        const keys = a.dupe([]const u8, &.{ prefix, "u" }) catch return;
+        out.append(a, .{ .keys = keys, .action = action, .args = null, .lua = false }) catch {};
     }
 
     /// Asks the server which other hosts it knows; the answer arrives as a `hosts` change.
@@ -2146,7 +2186,60 @@ test "a successful default keymap is parsed without a legacy retry" {
     Server.gotDefaultKeymap(&s, &extra, .{ .ok = parsed.value });
     try std.testing.expectEqual(@as(u64, 1), c.next_id);
     try std.testing.expectEqual(@as(usize, 1), s.config_bindings.len);
+    try std.testing.expectEqual(@as(usize, 1), s.bindings.len);
     try std.testing.expectEqualStrings("pane.zoom", s.config_bindings[0].action);
+}
+
+test "mark unread follows the tab prefix without replacing a binding or a recorded shortcut" {
+    const settings = @import("../settings/settings.zig");
+    const shortcuts = settings.current.shortcuts;
+    settings.current.shortcuts = .empty;
+    defer settings.current.shortcuts = shortcuts;
+    var bindings = [_]Binding{
+        .{ .keys = &.{ "ctrl+x", "x" }, .action = "pane.close", .args = null, .lua = false },
+        .{ .keys = &.{ "ctrl+b", "c" }, .action = "client.tab.new", .args = null, .lua = false },
+        .{ .keys = &.{ "ctrl+b", "u", "z" }, .action = "pane.zoom", .args = null, .lua = false },
+    };
+    var s: Server = .{ .url = undefined, .client_label = undefined, .config_bindings = bindings[0..2] };
+    defer s.overrides_arena.deinit();
+    s.applyShortcuts();
+    try std.testing.expectEqual(3, s.bindings.len);
+    try std.testing.expectEqualStrings("client.tab.mark_unread", s.bindings[2].action);
+    try std.testing.expectEqualStrings("ctrl+b", s.bindings[2].keys[0]);
+    try std.testing.expectEqualStrings("u", s.bindings[2].keys[1]);
+
+    s.config_bindings = &bindings;
+    s.applyShortcuts();
+    try std.testing.expectEqual(3, s.bindings.len);
+    s.config_bindings = bindings[0..2];
+    var disabled = [_]settings.Shortcut{.{ .action = @constCast("client.tab.mark_unread"), .keys = "", .args = "" }};
+    settings.current.shortcuts.items = &disabled;
+    s.applyShortcuts();
+    try std.testing.expectEqual(2, s.bindings.len);
+}
+
+test "an unread reminder follows its window through a fresh view and ends with it" {
+    var s: Server = .{ .url = &.{}, .client_label = &.{} };
+    defer s.sessions.deinit(gpa);
+    defer s.views.deinit(gpa);
+    defer s.dropView("s");
+    try s.sessions.append(gpa, .{ .id = @constCast("s"), .label = &.{} });
+    const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\[{"session_id":"s","revision":1,"windows":[{"window_id":"a"}]},
+        \\ {"session_id":"s","revision":2,"windows":[{"window_id":"b"},{"window_id":"a"}]},
+        \\ {"session_id":"s","revision":3,"windows":[{"window_id":"b"}]},
+        \\ {"session_id":"s","revision":4,"windows":[{"window_id":"a"}]}]
+    , .{});
+    defer parsed.deinit();
+    const changes = parsed.value.array.items;
+    s.applyView(changes[0]);
+    s.sessionView("s").?.window("a").?.unread = true;
+    s.applyView(changes[1]);
+    const v = s.sessionView("s").?;
+    try std.testing.expect(v.window("a").?.unread and !v.window("b").?.unread);
+    s.applyView(changes[2]);
+    s.applyView(changes[3]);
+    try std.testing.expect(!s.sessionView("s").?.window("a").?.unread);
 }
 
 test "repeated prefetch leaves room for a switch and never evicts parked terminals" {

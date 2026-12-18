@@ -33,6 +33,7 @@ const local = [_]struct { title: [:0]const u8, action: [:0]const u8, words: []co
 
 const small_actions = [_]struct { title: []const u8, name: []const u8, category: []const u8 }{
     .{ .title = "Quick Look", .name = "client.quick_look", .category = "Pane" },
+    .{ .title = "Mark window as unread", .name = "client.tab.mark_unread", .category = "Tab" },
     .{ .title = "Mute or unmute tab", .name = "client.tab.mute", .category = "Tab" },
     .{ .title = "Switch host", .name = "client.host.switch", .category = "Host" },
     .{ .title = "Remove host…", .name = "client.host.remove", .category = "Host" },

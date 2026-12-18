@@ -67,6 +67,8 @@ pub const Window = struct {
     focused_block_id: ?[]const u8,
     zoomed_block_id: ?[]const u8,
     layers: []Layer,
+    /// A reminder set in this client, independent of the panes' activity.
+    unread: bool = false,
 
     pub fn tiled(w: Window) ?Layer {
         for (w.layers) |l| if (!l.floating) return l;
@@ -102,12 +104,12 @@ pub const SessionView = struct {
         arena.deinit();
     }
 
-    pub fn activeWindow(v: *const SessionView) ?*const Window {
+    pub fn activeWindow(v: *const SessionView) ?*Window {
         if (v.active_window_id) |id| for (v.windows) |*w| if (std.mem.eql(u8, w.id, id)) return w;
         return if (v.windows.len > 0) &v.windows[0] else null;
     }
 
-    pub fn window(v: *const SessionView, id: []const u8) ?*const Window {
+    pub fn window(v: *const SessionView, id: []const u8) ?*Window {
         for (v.windows) |*w| if (std.mem.eql(u8, w.id, id)) return w;
         return null;
     }

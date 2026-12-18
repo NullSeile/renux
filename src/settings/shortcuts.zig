@@ -114,6 +114,7 @@ pub fn build(a: *App, p: *adw.PreferencesPage, page: *Page) void {
         }
     };
     for (s.config_bindings) |b| Add.one(a, page, list, &seen, b.action, b.args orelse "");
+    Add.one(a, page, list, &seen, "client.tab.mark_unread", "");
     for (settings.current.shortcuts.items) |sc| Add.one(a, page, list, &seen, sc.action, sc.args);
     for (s.actions) |act| if (!act.needs_args) Add.one(a, page, list, &seen, act.name, "");
     _ = gtk.SearchEntry.signals.search_changed.connect(filter, *Page, &filterChanged, page, .{});

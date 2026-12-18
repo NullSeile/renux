@@ -370,6 +370,8 @@ const RowMark = struct {
     /// The panes the tile was made for; another set needs another tile.
     tile_for: u64 = 0,
     button: ?*gtk.Widget = null,
+    unread_dot: ?*gtk.Widget = null,
+    window_menu: ?*gio.Menu = null,
     /// For an agent's row: its status in a word, and how long it has been so.
     sub: ?*gtk.Label = null,
     when: ?*gtk.Label = null,
@@ -562,6 +564,8 @@ pub const App = struct {
     /// The window the person is looking at, which may differ from the session's active one.
     session_id: ?[]u8 = null,
     window_id: ?[]u8 = null,
+    /// The tab on screen at the last refresh, not an intermediate selection while switching hosts.
+    last_tab: ?u64 = null,
     rebuilding: bool = false,
     was_online: bool = false,
     /// The shown session was chosen by the app, not the person.
@@ -1968,12 +1972,55 @@ pub const App = struct {
             _ = glib.Source.remove(a.refresh_idle);
             a.refresh_idle = 0;
         }
+        if (a.tabs_stale) a.noteVisit();
         const sidebar = a.sidebar_stale;
         const tabs = a.tabs_stale or sidebar;
         a.sidebar_stale = false;
         a.tabs_stale = false;
         if (sidebar) a.syncSidebar();
         if (tabs) a.syncTabs();
+    }
+
+    /// Marking the current window must survive redraws and pane changes until we come back.
+    fn noteVisit(a: *App) void {
+        const w = a.shownWindow() orelse {
+            a.last_tab = null;
+            return;
+        };
+        const key = hashParts(&.{ a.current.?.page, a.session_id.?, w.id });
+        if (a.last_tab == key) return;
+        a.last_tab = key;
+        if (w.unread) {
+            w.unread = false;
+            a.sidebar_stale = true;
+        }
+    }
+
+    test "an unread window stays marked until its next visit" {
+        const parsed = try std.json.parseFromSlice(std.json.Value, gpa,
+            \\{"session_id":"s","windows":[{"window_id":"one"},{"window_id":"two"}]}
+        , .{});
+        defer parsed.deinit();
+        const v = (try view.parse(parsed.value)).?;
+        defer v.destroy();
+        var s: Server = .{ .url = &.{}, .client_label = &.{} };
+        defer s.views.deinit(gpa);
+        try s.views.put(gpa, v.session_id, v);
+        var a: App = .{ .app = undefined, .server = &s, .session_id = @constCast("s"), .refresh_idle = 1 };
+        var h: Host = .{ .app = &a, .server = &s, .page = @constCast("local"), .workspace = undefined, .label = &.{}, .shot = undefined };
+        a.current = &h;
+        a.tabs_stale = true; // The first mark arrives before the tab strip catches up.
+        for (0..2) |_| {
+            try std.testing.expect(perform(&h, "client.tab.mark_unread", null, "s"));
+            a.noteVisit();
+            try std.testing.expect(v.windows[0].unread and !v.windows[1].unread);
+        }
+        a.window_id = @constCast("two");
+        a.noteVisit();
+        try std.testing.expect(v.windows[0].unread);
+        a.window_id = @constCast("one");
+        a.noteVisit();
+        try std.testing.expect(!v.windows[0].unread);
     }
 
     /// A tab's name: every program in its window, or its focused pane's, as the setting says.
@@ -2013,6 +2060,7 @@ pub const App = struct {
                 var tbuf: [256]u8 = undefined;
                 const title = tabTitle(host, &tbuf, w, session_view);
                 if (mark.label) |l| if (!std.mem.eql(u8, std.mem.span(l.getText()), title)) l.setText(title.ptr);
+                mark.unread_dot.?.setVisible(@intFromBool(w.unread));
                 a.updateTile(mark, host.server, w);
             }
             return;
@@ -2035,6 +2083,7 @@ pub const App = struct {
             label.setXalign(0);
             label.as(gtk.Widget).setHexpand(1);
             line.append(label.as(gtk.Widget));
+            const dot = unreadDot(line, w.unread);
             var abuf: [600]u8 = undefined;
             // A tab that can't be named is left out, and the marks then differ from the windows,
             // so the next change builds the strip again.
@@ -2047,7 +2096,7 @@ pub const App = struct {
             tab.as(gtk.Actionable).setActionName("app.show-window");
             tab.as(gtk.Actionable).setActionTargetValue(glib.Variant.newString(ids.ptr));
             if (settings.current.tab_fill) tab.as(gtk.Widget).setHexpand(1) else tab.as(gtk.Widget).setSizeRequest(180, -1);
-            a.tab_marks.append(gpa, .{ .key = hashParts(&.{w.id}), .label = label, .line = line, .tile = tile, .tile_for = tileFor(w), .button = tab.as(gtk.Widget) }) catch continue;
+            a.tab_marks.append(gpa, .{ .key = hashParts(&.{w.id}), .label = label, .line = line, .tile = tile, .tile_for = tileFor(w), .button = tab.as(gtk.Widget), .unread_dot = dot }) catch continue;
             a.tab_strip.append(tab.as(gtk.Widget));
         }
         const add = icons.button(.plus, "New tab", "app.new-window");
@@ -2535,6 +2584,12 @@ pub const App = struct {
                     setLabel(mark.label, rowTitle(want.host, &buf, want.window.?, want.view.?));
                     a.updateTile(mark, want.host.server, want.window.?);
                 }
+                const dot = mark.unread_dot.?;
+                const unread = @intFromBool(want.window.?.unread);
+                if (dot.getVisible() != unread) {
+                    dot.setVisible(unread);
+                    fillWindowMenu(mark.window_menu.?, want);
+                }
                 // `rows` holds the tile too, for `refreshRows`.
                 if (row.*) |*r| r.tile = mark.tile;
             },
@@ -2710,6 +2765,7 @@ pub const App = struct {
                     mark.tile = tile;
                     mark.tile_for = tileFor(w);
                 }
+                mark.unread_dot = unreadDot(line, w.unread);
                 if (want.kids > 0) {
                     // Folded, it says how many windows are tucked under it.
                     if (want.collapsed) {
@@ -2730,9 +2786,11 @@ pub const App = struct {
                     if (want.collapsed) fold.as(gtk.Widget).addCssClass("folded");
                     line.append(fold.as(gtk.Widget));
                 }
-                const model = windowMenu(session.id, w.id);
-                defer model.unref();
-                const more = menuButton(model, "Window");
+                const menu = gio.Menu.new();
+                defer menu.unref();
+                fillWindowMenu(menu, want);
+                mark.window_menu = menu;
+                const more = menuButton(menu.as(gio.MenuModel), "Window");
                 more.as(gtk.Widget).addCssClass("row-more");
                 // Its hover highlight keeps clear of the row's own edge, above, below and beside.
                 more.as(gtk.Widget).setValign(.center);
@@ -3815,6 +3873,13 @@ pub const App = struct {
             return true;
         }
         if (std.mem.eql(u8, action, "client.tab.new")) return a.did(newWindow);
+        if (std.mem.eql(u8, action, "client.tab.mark_unread")) {
+            const w = a.shownWindow() orelse return false;
+            if (a.tabs_stale) a.noteVisit();
+            w.unread = true;
+            a.rebuildSidebar();
+            return true;
+        }
         if (std.mem.eql(u8, action, "client.tab.close")) {
             const s = a.server orelse return false;
             const sid = a.session_id orelse return false;
@@ -4544,7 +4609,7 @@ pub const App = struct {
         return true;
     }
 
-    fn shownWindow(a: *App) ?*const view.Window {
+    fn shownWindow(a: *App) ?*view.Window {
         const s = a.server orelse return null;
         const v = s.sessionView(a.session_id orelse return null) orelse return null;
         return (if (a.window_id) |wid| v.window(wid) else null) orelse v.activeWindow();
@@ -4657,7 +4722,7 @@ pub const App = struct {
             _ = gio.SimpleAction.signals.activate.connect(action, *App, &Thunk.run, a, .{});
             a.app.as(gio.ActionMap).addAction(action.as(gio.Action));
         }
-        inline for (.{ .{ "close-window", closeWindowAction }, .{ "toggle-window", toggleWindow }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
+        inline for (.{ .{ "close-window", closeWindowAction }, .{ "toggle-window", toggleWindow }, .{ "toggle-unread", toggleUnread }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
             const action = gio.SimpleAction.new(e[0], glib.VariantType.new("s"));
             const Thunk = struct {
                 fn run(_: *gio.SimpleAction, param: ?*glib.Variant, app: *App) callconv(.c) void {
@@ -4800,6 +4865,18 @@ pub const App = struct {
 
     fn retry(a: *App) void {
         if (a.server) |s| s.retry();
+    }
+
+    fn toggleUnread(a: *App, where: []const u8, window_id: []const u8) void {
+        // A background window's menu must not select its host or session.
+        const space = std.mem.indexOfScalar(u8, where, ' ') orelse return;
+        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, where[0..space])) {
+            const v = h.server.sessionView(where[space + 1 ..]) orelse return;
+            const w = v.window(window_id) orelse return;
+            w.unread = !w.unread;
+            a.rebuildSidebar();
+            return;
+        };
     }
 
     fn closeWindowAction(a: *App, session_id: []const u8, window_id: []const u8) void {
@@ -5816,6 +5893,7 @@ pub fn describeAction(a: *App, buf: []u8, action: []const u8, args: ?[]const u8,
         title = act.title;
     };
     if (title.len == 0 and std.mem.eql(u8, action, "pane.copy_mode.enter")) title = "Enter copy mode";
+    if (title.len == 0 and std.mem.eql(u8, action, "client.tab.mark_unread")) title = "Mark window as unread";
     var name_buf: [64]u8 = undefined;
     const known = [_][2][]const u8{
         .{ "pane.split", "Split" },                   .{ "pane.focus", "Focus" },
@@ -5987,18 +6065,33 @@ fn balanceNode(s: *Server, sid: []const u8, n: *const view.Node) void {
     }
 }
 
-/// The "•••" menu on a window's row. Its actions carry "session window" as their target.
-fn windowMenu(session_id: []const u8, window_id: []const u8) *gio.MenuModel {
-    var buf: [512]u8 = undefined;
-    const target = std.fmt.bufPrintSentinel(&buf, "{s} {s}", .{ session_id, window_id }, 0) catch "";
-    const menu = gio.Menu.new();
-    inline for (.{ .{ "Rename…", "app.rename-window" }, .{ "Close window", "app.close-window" } }) |e| {
+fn unreadDot(line: *gtk.Box, unread: bool) *gtk.Widget {
+    const dot = gtk.Box.new(.horizontal, 0).as(gtk.Widget);
+    dot.addCssClass("activity-unread");
+    dot.setValign(.center);
+    dot.setTooltipText("Unread");
+    dot.setVisible(@intFromBool(unread));
+    line.append(dot);
+    return dot;
+}
+
+/// The "•••" menu on a window's row.
+fn fillWindowMenu(menu: *gio.Menu, want: RowPlan) void {
+    const w = want.window.?;
+    var buf: [600]u8 = undefined;
+    const full = std.fmt.bufPrintSentinel(&buf, "{s} {s} {s}", .{ want.host.page, want.session.?.id, w.id }, 0) catch return;
+    const ids = full[want.host.page.len + 1 ..];
+    menu.removeAll();
+    inline for (.{
+        .{ "Rename…", "app.rename-window", ids },
+        .{ if (w.unread) "Mark as Read" else "Mark as Unread", "app.toggle-unread", full },
+        .{ "Close window", "app.close-window", ids },
+    }) |e| {
         const item = gio.MenuItem.new(e[0], null);
-        item.setActionAndTargetValue(e[1], glib.Variant.newString(target.ptr));
+        item.setActionAndTargetValue(e[1], glib.Variant.newString(e[2].ptr));
         menu.appendItem(item);
         item.unref();
     }
-    return menu.as(gio.MenuModel);
 }
 
 fn sessionMenu(session_id: []const u8) *gio.MenuModel {
