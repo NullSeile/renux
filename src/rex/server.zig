@@ -69,6 +69,8 @@ pub const BlockInfo = struct {
     /// The program's own short name for what it is doing, such as a task's name.
     task: ?[]u8 = null,
     program: ?[]u8 = null,
+    /// Present only for a local foreground process running as this user.
+    foreground_pid: ?i32 = null,
     folder: ?[]u8 = null,
     title: ?[]u8 = null,
     /// Percent done, -1 for work without a known end, or null.
@@ -423,7 +425,10 @@ pub const Server = struct {
             var vit = s.views.valueIterator();
             while (vit.next()) |v| v.*.revision = -1;
             var bit = s.blocks.valueIterator();
-            while (bit.next()) |b| b.details = .unread;
+            while (bit.next()) |b| {
+                b.details = .unread;
+                b.foreground_pid = null;
+            }
         }
 
         var ids: std.ArrayList([]const u8) = .empty;
@@ -734,15 +739,44 @@ pub const Server = struct {
         try std.testing.expect(runs("htop", null, null) == null);
     }
 
+    fn localPid(s: *const Server, foreground: ?json.Value) ?i32 {
+        if (@import("builtin").os.tag != .linux or !std.mem.startsWith(u8, s.url, "unix://")) return null;
+        if ((json.int(foreground, "user_id") orelse return null) != std.c.getuid()) return null;
+        const pid = json.int(foreground, "pid") orelse return null;
+        return if (pid > 1) std.math.cast(i32, pid) else null;
+    }
+
     /// An interpreter's script says more than its name, so node running claude counts as claude.
-    fn setProgram(_: *Server, b: *BlockInfo, foreground: ?json.Value) void {
+    fn setProgram(s: *Server, b: *BlockInfo, foreground: ?json.Value) void {
+        b.foreground_pid = null;
         const name = programName(json.str(foreground, "name") orelse return, json.str(foreground, "invoked_path"));
+        b.foreground_pid = s.localPid(foreground);
         var buf: [256]u8 = undefined;
         const text = if (runs(name, json.str(foreground, "script"), json.str(foreground, "argv0"))) |what|
             std.fmt.bufPrint(&buf, "{s}/{s}", .{ name, what }) catch name
         else
             name;
         setStr(&b.program, text);
+    }
+
+    test "a PID needs a matching local user and a fresh program name" {
+        if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+        var url = "unix:///test".*;
+        var server: Server = .{ .url = &url, .client_label = &.{}, .state = .online };
+        var b: BlockInfo = .{};
+        defer b.deinit();
+        var buf: [128]u8 = undefined;
+        const text = try std.fmt.bufPrint(&buf, "[{{\"name\":\"pi\",\"user_id\":{d},\"pid\":42}},{{\"user_id\":{d},\"pid\":99}}]", .{ std.c.getuid(), std.c.getuid() });
+        const fields = try std.json.parseFromSlice(json.Value, std.testing.allocator, text, .{});
+        defer fields.deinit();
+        server.setProgram(&b, fields.value.array.items[0]);
+        try std.testing.expectEqual(@as(?i32, 42), b.foreground_pid);
+        server.setProgram(&b, fields.value.array.items[1]);
+        try std.testing.expect(b.foreground_pid == null);
+        var remote = "ssh://test".*;
+        server.url = &remote;
+        server.setProgram(&b, fields.value.array.items[0]);
+        try std.testing.expect(b.foreground_pid == null);
     }
 
     const DetailFor = struct {

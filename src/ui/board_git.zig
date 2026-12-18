@@ -1,9 +1,8 @@
-//! Git context for the agent board. Only local folders are looked up. Jobs belong to the
-//! cache, never a card or a host: either may have gone away by the time a command answers.
+//! Local checkout details for visible cards. PRs are tracked separately, per agent,
+//! so two agents sharing a folder never share an inferred PR.
 const std = @import("std");
 const glib = @import("glib");
 const Board = @import("board.zig").Board;
-const Server = @import("../rex/server.zig").Server;
 const proc = @import("../util/proc.zig");
 const settings = @import("../settings/settings.zig");
 const gpa = std.heap.c_allocator;
@@ -69,44 +68,16 @@ test "checkout summary counts binary files and renames but not clean or invalid 
     try std.testing.expect(Summary.parse("1\t-\tb\n") == null);
 }
 
-pub const Pull = struct {
-    number: u64,
-    url: [:0]const u8,
-    title: []const u8,
-    state: enum { OPEN, MERGED, CLOSED },
-    isDraft: bool,
-    headRefName: []const u8,
-
-    pub fn status(p: Pull) []const u8 {
-        return switch (p.state) {
-            .OPEN => if (p.isDraft) "Draft" else "Open",
-            .MERGED => "Merged",
-            .CLOSED => "Closed",
-        };
-    }
-
-    fn parse(text: []const u8, branch: []const u8) ?std.json.Parsed(Pull) {
-        const parsed = std.json.parseFromSlice(Pull, gpa, text, .{ .allocate = .alloc_always }) catch return null;
-        const p = parsed.value;
-        // A checkout may have switched branches while gh was asking GitHub.
-        if (std.mem.eql(u8, branch, p.headRefName) and p.number > 0 and std.mem.startsWith(u8, p.url, "https://") and
-            std.mem.indexOfAny(u8, p.url, "\x00\r\n\t ") == null) return parsed;
-        parsed.deinit();
-        return null;
-    }
-};
+const max_jobs = 4;
 
 pub const Cache = struct {
     folders: std.ArrayList(*Folder) = .empty,
     running: usize = 0,
 
-    /// Called once per visible card. The board's existing clock drives retries, including
-    /// negative results (not a checkout, no PR, missing tools, offline).
-    pub fn lookup(cache: *Cache, board: *Board, pwd: []const u8) ?*Folder {
+    /// Called once per visible card. The board's clock drives retries, including misses.
+    pub fn lookup(cache: *Cache, board: *Board, path: []const u8) ?*Folder {
         const st = &settings.current;
-        if (!(st.board_projects or st.board_branches or st.board_pull_requests or st.board_git_summary) or !board.shown()) return null;
-        var buf: [4096]u8 = undefined;
-        const path = Server.folderPath(&buf, pwd) orelse return null;
+        if (!(st.board_projects or st.board_branches or st.board_git_summary) or !board.shown()) return null;
         if (std.mem.indexOfAny(u8, path, "\x00\r\n") != null or !std.unicode.utf8ValidateSlice(path)) return null;
         const f = for (cache.folders.items) |f| {
             if (std.mem.eql(u8, f.path, path)) break f;
@@ -123,7 +94,7 @@ pub const Cache = struct {
         };
         f.used = true;
         // Don't start a process per pane all at once. Each completion schedules another pass.
-        if (!f.busy and cache.running < 4 and f.start(glib.getMonotonicTime())) {
+        if (!f.busy and cache.running < max_jobs and f.start(glib.getMonotonicTime())) {
             cache.running += 1;
             f.busy = true;
         }
@@ -141,7 +112,6 @@ pub const Cache = struct {
                 continue;
             }
             _ = cache.folders.swapRemove(i);
-            f.clearPull();
             if (f.text) |t| gpa.free(t);
             gpa.free(f.path);
             gpa.destroy(f);
@@ -155,12 +125,10 @@ pub const Folder = struct {
     used: bool = false,
     busy: bool = false,
     next_git: i64 = 0,
-    next_pr: i64 = 0,
     next_summary: i64 = 0,
     summary: ?Summary = null,
     text: ?[]u8 = null,
     repo: ?Repo = null,
-    pull: ?std.json.Parsed(Pull) = null,
 
     fn start(f: *Folder, now: i64) bool {
         if (now >= f.next_git) {
@@ -172,10 +140,6 @@ pub const Folder = struct {
             // Ask for the whole checkout even from a subfolder, without external diff tools.
             if (proc.runInRepo(f.path, &.{ "git", "--no-optional-locks", "-c", "core.quotePath=true", "diff", "--numstat", "--no-relative", "--no-ext-diff", "--no-textconv", "--no-color", "HEAD", "--" }, f, summaryDone)) return true;
             f.summary = null;
-        } else if (settings.current.board_pull_requests and now >= f.next_pr and f.repo != null and f.repo.?.branch != null) {
-            f.next_pr = now + 120 * std.time.us_per_s;
-            if (proc.runInRepo(f.path, &.{ "gh", "pr", "view", "--json", "number,url,title,state,isDraft,headRefName" }, f, pullDone)) return true;
-            f.clearPull();
         }
         return false;
     }
@@ -185,17 +149,10 @@ pub const Folder = struct {
             if (output != null and std.mem.eql(u8, old, output.?)) return;
             gpa.free(old);
         }
-        f.clearPull();
-        f.next_pr = 0;
         f.summary = null;
         f.next_summary = 0;
         f.text = if (output) |t| gpa.dupe(u8, t) catch null else null;
         f.repo = Repo.parse(f.text orelse "");
-    }
-
-    fn clearPull(f: *Folder) void {
-        if (f.pull) |p| p.deinit();
-        f.pull = null;
     }
 
     fn gitDone(ctx: ?*anyopaque, output: ?[]const u8) void {
@@ -207,13 +164,6 @@ pub const Folder = struct {
     fn summaryDone(ctx: ?*anyopaque, output: ?[]const u8) void {
         const f: *Folder = @ptrCast(@alignCast(ctx.?));
         f.summary = Summary.parse(output orelse "");
-        f.finished();
-    }
-
-    fn pullDone(ctx: ?*anyopaque, output: ?[]const u8) void {
-        const f: *Folder = @ptrCast(@alignCast(ctx.?));
-        f.clearPull();
-        if (output) |text| f.pull = Pull.parse(text, f.repo.?.branch.?);
         f.finished();
     }
 
@@ -235,23 +185,14 @@ test "board groups linked worktrees, not unrelated checkouts, and handles detach
     try std.testing.expect(Repo.order(a, null) == .lt and Repo.order(null, null) == .eq);
 }
 
-test "a PR must match the checkout and link to HTTPS; changing branch drops it" {
-    const fields =
-        \\"number":184,"title":"Retry","state":"OPEN","isDraft":true,"headRefName":"fix/retry"}
-    ;
-    const text = "{\"url\":\"https://github.com/example/repo/pull/184\"," ++ fields;
-    try std.testing.expect(Pull.parse(text, "main") == null);
-    try std.testing.expect(Pull.parse("{\"url\":\"file:///tmp/test\"," ++ fields, "fix/retry") == null);
+test "changing branch drops the previous checkout summary" {
     var f: Folder = .{ .board = undefined, .path = undefined };
     defer f.setGit(null);
     const git = "/work/repo\n/work/repo/.git\nrefs/heads/fix/retry\n";
     f.setGit(git);
-    f.pull = Pull.parse(text, f.repo.?.branch.?);
-    f.next_pr = 42;
     f.summary = .{ .files = 2 };
     f.setGit(git);
-    try std.testing.expectEqualStrings("Draft", f.pull.?.value.status());
-    try std.testing.expect(f.next_pr == 42 and f.summary.?.files == 2);
+    try std.testing.expect(f.summary.?.files == 2);
     f.setGit("/work/repo\n/work/repo/.git\nrefs/heads/main\n");
-    try std.testing.expect(f.pull == null and f.next_pr == 0 and f.summary == null);
+    try std.testing.expect(f.summary == null);
 }

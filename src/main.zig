@@ -94,6 +94,9 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = App;
     _ = @import("app/awake.zig");
+    _ = @import("app/agent_tracker.zig");
+    _ = @import("rex/agent_watch.zig");
+    _ = @import("rex/agent_pull.zig");
     _ = @import("rex/ws.zig");
     _ = @import("rex/ssh.zig");
     _ = @import("terminal/term.zig");

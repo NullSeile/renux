@@ -151,14 +151,36 @@ question, permission request or sign-in prompt to Rex. **Compact cards** keeps m
 Attention cards and moves the others to hover. **Hide idle** gives the board's full width
 to Running, Attention and Done.
 
-Under **Agent Board · Local Repositories**, project names, branches, Git change summaries
-and GitHub pull requests are independent switches. Project names enable **By project**,
-which keeps linked Git worktrees together. The summary counts tracked changes since the last
-commit across the whole checkout, not just an individual agent's edits. Untracked files are
-excluded. PR links use the signed-in GitHub CLI (`gh`). Click the PR
-number or press `p` to open it. Click the rest of the card or press Enter to jump to the
-pane. Lookups run in the background while the board is open. Remote panes and folders
-outside Git repositories keep the usual session and path.
+Under **Agent Board · Local Repositories**, project names, branches and Git change
+summaries are independent switches. Project names enable **By project**, which keeps linked
+Git worktrees together. The summary counts tracked changes since the last commit across the
+whole checkout, not just an individual agent's edits. Untracked files are excluded.
+
+On Linux, enable **Developer → Views → Agent board** to reveal **Track GitHub pull
+requests** under **Agent Board · Local Repositories**. It’s off by default. With it on,
+Renux watches Git and GitHub CLI commands run by recognized local agents, even while
+the board is closed. It checks the worktree the command used, including linked worktrees,
+and verifies PRs with your signed-in GitHub CLI (`gh`). It doesn’t install hooks, read
+terminal output or save command lines.
+
+For `git commit`, explicit pushes of the current branch and ordinary `gh pr create`
+commands, Renux looks for one open PR on GitHub.com matching the observed branch
+and commit. For `gh pr create` with both `--head` and `--base`, Renux can match
+those branches even in a temporary checkout.
+
+Renux also recognizes edits such as `gh pr edit 44 -R owner/repo --body-file -` and
+`gh api repos/owner/repo/pulls/44 --method PATCH --input -`. The PR number and
+repository must be explicit, and the checkout must be on the PR’s source branch.
+Viewing a PR or fetching a branch won’t claim it for the agent.
+
+For explicit branch and edit commands, Renux checks the checkout’s GitHub.com `origin`
+and compares the command with open PRs locally. It skips forks, ambiguous matches and
+repositories with more than 30 open PRs for these lookups.
+
+If Renux missed a PR, copy its `https://github.com/owner/repo/pull/123` URL, select
+the local agent’s card and press `Shift+P`. Renux verifies the PR before replacing a
+link. Click the number or press `p` to open it. Links follow the PR through review and
+closure. They’re kept in memory and cleared when tracking or the board is disabled.
 
 In the overview, the arrow keys or `h` `j` `k` `l` move between tabs, Enter goes to one and
 Escape goes back. `x` closes the tab the ring is on, `c` opens a new tab in its session and

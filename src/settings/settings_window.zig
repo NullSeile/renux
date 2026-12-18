@@ -61,12 +61,13 @@ const Ctx = struct {
     drawings: std.ArrayList(*gtk.Widget) = .empty,
     icon_sample: ?*gtk.Widget = null,
     collapse_row: ?*gtk.Widget = null,
+    tracking_row: ?*gtk.Widget = null,
     shortcuts_page: shortcuts.Page,
 
-    fn syncCollapseRow(ctx: *Ctx) void {
-        const row = ctx.collapse_row orelse return;
+    fn syncDeveloperRows(ctx: *Ctx) void {
         const st = &settings.current;
-        row.setSensitive(@intFromBool(st.group_spawned_windows or (st.agent_board and st.board_subagents == .grouped)));
+        if (ctx.collapse_row) |row| row.setSensitive(@intFromBool(st.group_spawned_windows or (st.agent_board and st.board_subagents == .grouped)));
+        if (ctx.tracking_row) |row| row.setVisible(@intFromBool(st.agent_board));
     }
 
     fn al(ctx: *Ctx) std.mem.Allocator {
@@ -214,7 +215,7 @@ fn Bound(comptime T: type) type {
         fn changed(b: *@This()) void {
             settings.save();
             if (b.after) |f| f(b.ctx.app);
-            b.ctx.syncCollapseRow();
+            b.ctx.syncDeveloperRows();
             redrawArt(b.ctx);
         }
     };
@@ -1559,7 +1560,6 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     switchRow(ctx, views, "Overview", &st.overview, App.viewsChanged);
     noteSwitchRow(ctx, views, "Group spawned windows", "Windows a pane opens, such as an orchestrator's agents, sit under its window in the sidebar and fold away. Only on this computer's server", &st.group_spawned_windows, App.spawnedWindowsChanged);
     ctx.collapse_row = addSwitch(ctx, views, "Collapse spawned windows by default", "Start groups collapsed in the sidebar and on the Agent Board. Groups you expand stay open as new windows appear.", &st.collapse_spawned_windows, App.spawnedWindowsChanged);
-    ctx.syncCollapseRow();
     const board_view = group(p, "Agent Board");
     board_view.setDescription("Grouped nests local subagents under their parent. Hidden removes them from both the board and the activity panel.");
     segments(ctx, board_view, "Subagents", settings.Subagents, &st.board_subagents, &.{ "Flat", "Grouped", "Hidden" }, App.agentsFilterChanged);
@@ -1568,9 +1568,12 @@ fn developerPage(ctx: *Ctx) *gtk.Widget {
     noteSwitchRow(ctx, board_view, "Hide idle", "Give the other three columns the full width of the board", &st.board_hide_idle, App.viewsChanged);
     const board = group(p, "Agent Board · Local Repositories");
     noteSwitchRow(ctx, board, "Project names", "Show the Git project on each card and add the By project grouping option", &st.board_projects, App.viewsChanged);
-    noteSwitchRow(ctx, board, "Branch names", "Show the checked-out Git branch on each card", &st.board_branches, App.viewsChanged);
+    noteSwitchRow(ctx, board, "Branch names", "Show the agent’s linked PR branch or the checked-out branch on each card", &st.board_branches, App.viewsChanged);
     noteSwitchRow(ctx, board, "Git change summary", "Show tracked files and lines changed since the last commit, across the whole checkout", &st.board_git_summary, App.viewsChanged);
-    noteSwitchRow(ctx, board, "GitHub pull requests", "Look up the branch’s pull request with the signed-in GitHub CLI (gh) while the board is open", &st.board_pull_requests, App.viewsChanged);
+    if (@import("builtin").os.tag == .linux) {
+        ctx.tracking_row = addSwitch(ctx, board, "Track GitHub pull requests", "Watch local agents’ Git and gh processes, even when the board is closed. Uses your signed-in GitHub CLI to verify PRs.", &st.board_track_pull_requests, App.viewsChanged);
+    }
+    ctx.syncDeveloperRows();
     const experiments = group(p, "Experiments");
     switchRow(ctx, experiments, "Smooth scrolling in full-screen programs", &st.program_scroll_glide, App.redrawAllPub);
     return p.as(gtk.Widget);
