@@ -151,14 +151,23 @@ question, permission request or sign-in prompt to Rex. **Compact cards** keeps m
 Attention cards and moves the others to hover. **Hide idle** gives the board's full width
 to Running, Attention and Done.
 
-Under **Agent Board · Local Repositories**, project names, branches, Git change summaries
-and GitHub pull requests are independent switches. Project names enable **By project**,
-which keeps linked Git worktrees together. The summary counts tracked changes since the last
-commit across the whole checkout, not just an individual agent's edits. Untracked files are
-excluded. PR links use the signed-in GitHub CLI (`gh`). Click the PR
-number or press `p` to open it. Click the rest of the card or press Enter to jump to the
-pane. Lookups run in the background while the board is open. Remote panes and folders
-outside Git repositories keep the usual session and path.
+Under **Agent Board · Local Repositories**, project names, branches and Git change
+summaries are independent switches. Project names enable **By project**, which keeps linked
+Git worktrees together. The summary counts tracked changes since the last commit across the
+whole checkout, not just an individual agent's edits. Untracked files are excluded.
+
+On Linux, enable **Developer → Views → Agent board** to reveal **Track GitHub pull
+requests** under **Agent Board · Local Repositories**. It’s off by default. With it on,
+Renux watches recognized local agents’ children for `git commit`, `git push` and `gh pr create`
+even while the board is closed. It checks the worktree the command used, including linked
+worktrees, with your signed-in GitHub CLI (`gh`). It doesn’t install hooks, read terminal
+output or save command lines.
+
+A card links to a PR only when one open PR on GitHub.com matches the observed branch and
+commit. Click the number or press `p` to open it. Renux follows that PR through review and
+closure. Activity before tracking started, very short commands, remote panes and ambiguous
+matches can leave a card without a link. Turning off tracking or the board clears the
+in-memory links. Lookups resume with new activity, not from the shell’s checkout.
 
 In the overview, the arrow keys or `h` `j` `k` `l` move between tabs, Enter goes to one and
 Escape goes back. `x` closes the tab the ring is on, `c` opens a new tab in its session and

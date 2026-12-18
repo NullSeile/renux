@@ -1018,7 +1018,7 @@ pub const Board = struct {
         pr.as(gtk.Widget).addCssClass("board-card-pr");
         pr.as(gtk.Widget).setFocusOnClick(0);
         const pr_label = gtk.Label.new("");
-        pr_label.setEllipsize(.start);
+        pr_label.setEllipsize(.end);
         pr.as(gtk.Button).setChild(pr_label.as(gtk.Widget));
         foot.append(pr.as(gtk.Widget));
         const since = gtk.Label.new("");
@@ -1110,9 +1110,12 @@ pub const Board = struct {
         c.progress.as(gtk.Widget).setVisible(@intFromBool(shows_progress));
         if (shows_progress) c.progress.setFraction(@as(f64, @floatFromInt(info.progress.?)) / 100.0);
 
-        const pwd = info.folder;
-        c.folder = if (!c.host.remote() and pwd != null) b.git.lookup(b, pwd.?) else null;
-        fillLocation(c, session_label, pwd);
+        const local = !c.host.remote() and b.shown();
+        const tracked = if (local and settings.trackAgentPulls()) b.app.agent_tracker.match(c.host.serial, c.block_id) else null;
+        var decoded: [4096]u8 = undefined;
+        const path = if (tracked) |m| m.path else rex.Server.folderPath(&decoded, info.folder orelse "");
+        c.folder = if (local and path != null) b.git.lookup(b, path.?) else null;
+        fillLocation(c, session_label, if (tracked) |m| m.path else info.folder, if (tracked) |m| m.pull else null);
         c.session_label_len = @min(session_label.len, c.session_label.len);
         @memcpy(c.session_label[0..c.session_label_len], session_label[0..c.session_label_len]);
 
@@ -1146,13 +1149,14 @@ pub const Board = struct {
 
     /// Git details share the existing footer. Keep its session and path when there's nothing
     /// to show, including on remote hosts and while the first lookup is in flight.
-    fn fillLocation(c: *Card, session: []const u8, pwd: ?[]const u8) void {
+    fn fillLocation(c: *Card, session: []const u8, pwd: ?[]const u8, pull: ?@import("../rex/agent_pull.zig").Pull) void {
         const st = &settings.current;
         const grouping = settings.boardGrouping();
         const repo = c.repo();
         const project = if (st.board_projects and repo != null) repo.?.project else null;
-        const branch = if (st.board_branches and repo != null) repo.?.branch else null;
-        const pull = if (st.board_pull_requests and c.folder != null) c.folder.?.pull else null;
+        const checkout = if (repo) |r| r.branch else null;
+        const other_branch = if (pull) |pr| !std.mem.eql(u8, checkout orelse "", pr.headRefName) else false;
+        const branch = if (!st.board_branches) null else if (pull) |pr| pr.headRefName else checkout;
         var buf: [8192]u8 = undefined;
         var short: [4096]u8 = undefined;
         const where = if (branch) |name| blk: {
@@ -1167,10 +1171,12 @@ pub const Board = struct {
         } else zt(&buf, if (grouping == .session) "" else session);
         setLabel(c.where, where);
         if (project != null or branch != null or pull != null) {
-            const tip = std.fmt.bufPrintSentinel(&buf, "{s} · {s}\n{s}{s}{s}", .{ c.host.label, session, c.folder.?.path, if (branch != null) "\n" else "", branch orelse "" }, 0) catch c.folder.?.path;
+            const prefix = if (branch == null) "" else if (other_branch) "\nPR branch: " else "\n";
+            const path = if (c.folder) |f| f.path else pwd orelse "";
+            const tip = std.fmt.bufPrintSentinel(&buf, "{s} · {s}\n{s}{s}{s}", .{ c.host.label, session, path, prefix, branch orelse "" }, 0) catch zt(&buf, path);
             c.widget.setTooltipText(tip.ptr);
         } else c.widget.setTooltipText(null);
-        const summary = if (st.board_git_summary and c.folder != null) c.folder.?.summary else null;
+        const summary = if (st.board_git_summary and c.folder != null and !other_branch) c.folder.?.summary else null;
         c.changes.as(gtk.Widget).setVisible(@intFromBool(summary != null));
         if (summary) |counts| {
             setLabel(c.files, std.fmt.bufPrintSentinel(&buf, "Checkout · {d} {s}", .{ counts.files, if (counts.files == 1) "file" else "files" }, 0) catch "");
@@ -1180,13 +1186,12 @@ pub const Board = struct {
             setLabel(c.removed, std.fmt.bufPrintSentinel(&buf, "−{d}", .{counts.removed}, 0) catch "");
         }
         c.pr.as(gtk.Widget).setVisible(@intFromBool(pull != null));
-        if (pull) |parsed| {
-            const pr = parsed.value;
-            const show_state = pr.state != .OPEN or pr.isDraft;
-            const label = std.fmt.bufPrintSentinel(&buf, "{s}{s}#{d}", .{ if (show_state) pr.status() else "", if (show_state) " " else "", pr.number }, 0) catch return;
+        if (pull) |pr| {
+            const state = pr.status();
+            const label = std.fmt.bufPrintSentinel(&buf, "#{d} · {s}", .{ pr.number, state }, 0) catch return;
             setLabel(c.pr_label, label);
             if (!std.mem.eql(u8, std.mem.span(c.pr.getUri()), pr.url)) c.pr.setUri(pr.url.ptr);
-            const tip = std.fmt.bufPrintSentinel(&buf, "{s} · {s}\nOpen pull request (p)", .{ pr.status(), pr.title }, 0) catch pr.url;
+            const tip = std.fmt.bufPrintSentinel(&buf, "{s} · {s}\n{s} · Open pull request (p)", .{ state, pr.title, pr.headRefName }, 0) catch pr.url;
             c.pr.as(gtk.Widget).setTooltipText(tip.ptr);
         }
     }

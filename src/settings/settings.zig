@@ -27,6 +27,11 @@ pub const PaddingColor = enum { terminal, theme };
 pub const Grouping = enum { none, session, host, project };
 pub const Subagents = enum { flat, grouped, hidden };
 
+/// The former branch lookup did not inspect child processes. Require a fresh opt-in.
+pub fn trackAgentPulls() bool {
+    return @import("builtin").os.tag == .linux and current.agent_board and current.board_track_pull_requests;
+}
+
 /// Remember the last choice without grouping by a field the person has switched off.
 pub fn boardGrouping() Grouping {
     if (current.board_grouping == .project and !current.board_projects) return .none;
@@ -203,7 +208,7 @@ pub const Settings = struct {
     board_git_summary: bool = false,
     board_projects: bool = false,
     board_branches: bool = false,
-    board_pull_requests: bool = false,
+    board_track_pull_requests: bool = false,
     /// Where the three dividers between the board's four columns are, as parts of its width.
     board_split_1: f64 = 0.25,
     board_split_2: f64 = 0.5,
@@ -1134,17 +1139,17 @@ test "the former hide-spawned-agents switch is respected until a display mode is
 }
 
 test "board Git details are opt-in and project grouping is only for the board" {
-    const root = try testFolder("[renux]\nboard-grouping=project\noverview-grouping=project\n");
+    const root = try testFolder("[renux]\nboard-grouping=project\noverview-grouping=project\nboard-pull-requests=true\n");
     defer removeTestFolder(root);
     load();
     try std.testing.expectEqual(Subagents.flat, current.board_subagents);
-    try std.testing.expect(!current.board_projects and !current.board_branches and !current.board_pull_requests);
+    try std.testing.expect(!current.board_projects and !current.board_branches and !current.board_track_pull_requests);
     try std.testing.expect(!current.board_attention_reasons and !current.board_compact and !current.board_hide_idle and !current.board_git_summary);
     try std.testing.expectEqual(Grouping.none, boardGrouping());
     try std.testing.expectEqual(Grouping.none, current.overview_grouping);
     current.board_subagents = .grouped;
     current.board_projects = true;
-    current.board_pull_requests = true;
+    current.board_track_pull_requests = true;
     current.board_attention_reasons = true;
     current.board_compact = true;
     current.board_hide_idle = true;
@@ -1154,7 +1159,12 @@ test "board Git details are opt-in and project grouping is only for the board" {
     load();
     try std.testing.expectEqual(Grouping.project, boardGrouping());
     try std.testing.expectEqual(Subagents.grouped, current.board_subagents);
-    try std.testing.expect(!current.board_branches and current.board_pull_requests);
+    try std.testing.expect(!current.board_branches and current.board_track_pull_requests);
+    try std.testing.expect(!trackAgentPulls());
+    current.agent_board = true;
+    try std.testing.expectEqual(@import("builtin").os.tag == .linux, trackAgentPulls());
+    current.board_track_pull_requests = false;
+    try std.testing.expect(!trackAgentPulls());
     try std.testing.expect(current.board_attention_reasons and current.board_compact and current.board_hide_idle and current.board_git_summary);
 }
 

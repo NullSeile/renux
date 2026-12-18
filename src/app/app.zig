@@ -503,6 +503,7 @@ pub const App = struct {
     sidebar_handle: *gtk.Widget = undefined,
     sidebar_drag_start: ?f64 = null,
     board: *@import("../ui/board.zig").Board = undefined,
+    agent_tracker: @import("agent_tracker.zig").Tracker = .{},
     /// Every tab at once, small, over the panes while it is open.
     overview: *@import("../ui/overview.zig").Overview = undefined,
     /// The buttons that group the board's cards and the overview's tabs, one pair for both.
@@ -595,6 +596,7 @@ pub const App = struct {
 
     pub fn run(a: *App) c_int {
         const code = a.app.as(gio.Application).run(0, null);
+        a.agent_tracker.stop();
         for (a.hosts.items) |h| if (h.server.ssh) |t| t.stop();
         return code;
     }
@@ -1572,6 +1574,7 @@ pub const App = struct {
         a.remoteOptionsChanged();
         // Nothing may still point at the host once it is freed: the activity panel's rows and
         // any open palette, Go to Anything or folder browser let go of it first.
+        a.agent_tracker.sync(a);
         a.activity.hostRemoved();
         a.board.hostRemoved();
         @import("../ui/palette.zig").serverGone(h.server);
@@ -1677,7 +1680,10 @@ pub const App = struct {
         const a = h.app;
         const here = a.current == h;
         // Runs even for background hosts and a closed block's final notification.
-        if (what == .block or what == .view or what == .sessions or what == .state) a.awakeChanged();
+        if (what == .block or what == .view or what == .sessions or what == .state) {
+            a.awakeChanged();
+            if (!h.remote()) a.agent_tracker.sync(a);
+        }
         switch (what) {
             .state => {
                 if (here) {
@@ -5516,6 +5522,7 @@ pub const App = struct {
         const st = &settings.current;
         a.board_button.as(gtk.Widget).setVisible(@intFromBool(st.agent_board));
         a.overview_button.setVisible(@intFromBool(st.overview));
+        a.agent_tracker.sync(a);
         if (!st.agent_board and a.board.shown()) a.showBoard(false);
         if (!st.overview) a.overview.hideNow();
         a.agentsFilterChanged();
