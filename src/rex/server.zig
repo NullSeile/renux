@@ -405,22 +405,24 @@ pub const Server = struct {
         s.scheduleReconnect(reason);
     }
 
+    fn noteRevision(s: *Server, revision: i64) void {
+        s.api_revision = revision;
+        if (s.only_window != null or revision == control.api_revision) return;
+        log.info("server uses API revision {d}; Renux was written for {d}", .{ revision, control.api_revision });
+        // Older servers lack calls Renux makes. Warn once in the full app.
+        if (revision > 0 and revision < control.min_api_revision and !s.warned_old) {
+            s.warned_old = true;
+            s.showMessage("This Rex server is older than Renux expects, so some things may not work. Update Rex on that computer.");
+        }
+    }
+
     fn onWelcome(ctx: *anyopaque, c: *Control, w: control.Welcome) void {
         const s: *Server = @ptrCast(@alignCast(ctx));
         if (c != s.attempt) return;
         s.autostart = false;
         if (s.reconnect_token) |t| gpa.free(t);
         s.reconnect_token = if (w.reconnect_token) |t| gpa.dupe(u8, t) catch null else null;
-        s.api_revision = w.api_revision;
-        if (w.api_revision != control.api_revision) {
-            log.info("server uses API revision {d}; Renux was written for {d}", .{ w.api_revision, control.api_revision });
-        }
-        // A newer server still speaks this revision. An older one lacks calls Renux makes, so say
-        // so once per server rather than let things fail one by one with no reason given.
-        if (w.api_revision > 0 and w.api_revision < control.min_api_revision and !s.warned_old) {
-            s.warned_old = true;
-            s.showMessage("This Rex server is older than Renux expects, so some things may not work. Update Rex on that computer.");
-        }
+        s.noteRevision(w.api_revision);
         if (!w.resumed) {
             freeKeys(&s.attached);
             // Nothing known from before is certain now: the server may have restarted, with its
@@ -456,7 +458,7 @@ pub const Server = struct {
                 s.setState(.online, "");
                 s.keepOnTailnet();
                 s.fetchKeymap();
-                s.call("server.version", no_args, void, {}, gotVersion);
+                if (s.only_window == null) s.call("server.version", no_args, void, {}, gotVersion);
                 s.notify(.sessions, null);
 
                 // Streams carry on; any whose session ended while away are dropped.
@@ -1859,7 +1861,7 @@ pub const Server = struct {
         }
     };
 
-    /// Reads the person's actions and bindings for the command palette.
+    /// Check for updates only in the full app, not on every standalone launch.
     fn gotVersion(s: *Server, _: *void, r: Result) void {
         const payload = switch (r) {
             .ok => |p| p,
@@ -2223,6 +2225,18 @@ test "a successful default keymap is parsed without a legacy retry" {
     try std.testing.expectEqual(@as(usize, 1), s.config_bindings.len);
     try std.testing.expectEqual(@as(usize, 1), s.bindings.len);
     try std.testing.expectEqualStrings("pane.zoom", s.config_bindings[0].action);
+}
+
+test "standalone terminals record the Rex revision without warning about it" {
+    var s: Server = .{ .url = &.{}, .client_label = &.{}, .only_window = &.{} };
+    defer s.message.deinit(gpa);
+    const old = control.min_api_revision - 1;
+    s.noteRevision(old);
+    try std.testing.expectEqual(old, s.api_revision);
+    try std.testing.expect(s.message.items.len == 0 and !s.warned_old);
+    s.only_window = null;
+    s.noteRevision(old);
+    try std.testing.expect(s.warned_old and s.message.items.len > 0);
 }
 
 test "standalone terminals keep direct shortcuts but don't intercept prefixes" {

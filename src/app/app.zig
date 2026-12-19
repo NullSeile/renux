@@ -1677,12 +1677,14 @@ pub const App = struct {
 
     /// Asks again whether each server could be updated, after the setting for it is switched.
     pub fn lookForUpdates(a: *App) void {
+        if (a.single != null) return;
         for (a.hosts.items) |h| updates.check(h.server.rex_version);
     }
 
     /// Says once, for each release, that a server could be updated to it. A Mac's Rex updates
     /// itself, so only servers that get Rex from a package are spoken for.
     fn announceUpdate(a: *App) void {
+        if (a.single != null) return;
         for (a.hosts.items) |h| {
             const s = h.server;
             const newer = updates.available(s.rex_version) orelse continue;
