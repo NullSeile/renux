@@ -566,6 +566,8 @@ pub const App = struct {
     window_id: ?[]u8 = null,
     /// The tab on screen at the last refresh, not an intermediate selection while switching hosts.
     last_tab: ?u64 = null,
+    /// A session created here, waiting for its first window.
+    pending_session: ?[]u8 = null,
     rebuilding: bool = false,
     was_online: bool = false,
     /// The shown session was chosen by the app, not the person.
@@ -1623,6 +1625,7 @@ pub const App = struct {
         a.theme_for = null;
         setSlot(&a.session_id, null);
         setSlot(&a.window_id, null);
+        setSlot(&a.pending_session, null);
         a.applyTheme();
         a.showState();
         _ = a.ensureSelection();
@@ -1696,6 +1699,10 @@ pub const App = struct {
                 }
                 a.rebuildSidebar();
                 a.announceUpdate();
+            },
+            .session_created => if (here) {
+                setSlot(&a.pending_session, session_id);
+                _ = a.ensureSelection();
             },
             .sessions => {
                 if (here) _ = a.ensureSelection();
@@ -1849,6 +1856,13 @@ pub const App = struct {
     /// Returns whether it showed one.
     fn ensureSelection(a: *App) bool {
         const s = a.server orelse return false;
+        // The create reply and the first view may arrive in either order.
+        if (a.pending_session) |id| if (s.sessionView(id)) |v| if (v.windows.len > 0) {
+            a.showBoard(false);
+            a.showSession(id);
+            setSlot(&a.pending_session, null);
+            return true;
+        };
         // A window opened for one tab shows it as soon as its session is known.
         if (std.c.getenv("RENUX_OPEN")) |env| if (!open_done) {
             var parts = std.mem.splitScalar(u8, std.mem.span(env), '\t');
