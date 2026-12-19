@@ -40,6 +40,7 @@ pub fn exit(v: *tv.TermView) void {
     const session = v.copy_mode orelse return;
     v.copy_mode = null;
     session.term.destroy();
+    v.updateLiveTitle();
     if (v.term()) |live| {
         _ = live.render(true);
         v.last_total = live.frame.scroll_total;

@@ -410,6 +410,7 @@ pub var term_opacity: f64 = 1;
 pub var card_stroke: u32 = 0;
 /// Told each time a pane has drawn, so the window's cursor layer can follow its cursor.
 pub var on_drawn: ?*const fn (v: *TermView) void = null;
+pub var on_title_changed: ?*const fn (v: *TermView) void = null;
 /// Set while the sidebar's edge is being dragged: panes keep the size their programs have, so
 /// text isn't laid out again at every step of the drag, and take the new size once at the end.
 pub var hold_sizes: bool = false;
@@ -1142,7 +1143,7 @@ pub const TermView = struct {
         const v: *TermView = @ptrCast(@alignCast(ctx));
         if (perf_log and key_at != 0 and echo_at == 0) echo_at = glib.getMonotonicTime();
         if (v.copy_mode == null) v.queueOutput();
-        v.updateTitle();
+        v.updateLiveTitle();
     }
 
     fn queueOutput(v: *TermView) void {
@@ -1205,16 +1206,27 @@ pub const TermView = struct {
         return out[0..n];
     }
 
+    /// The terminal stream can deliver a new title after the control connection reported it.
+    pub fn updateLiveTitle(v: *TermView) void {
+        if (v.syncTitle() and !v.frozen) if (on_title_changed) |f| f(v);
+    }
+
     pub fn updateTitle(v: *TermView) void {
-        const label = v.title_label orelse return;
+        _ = v.syncTitle();
+    }
+
+    fn syncTitle(v: *TermView) bool {
+        // Workspace panes own a label even with headers hidden. Skip unattached views.
+        const label = v.title_label orelse return false;
         var buf: [256]u8 = undefined;
         const t = v.title(&buf);
         const n = @min(t.len, v.title_buf.len - 1);
-        if (n == v.title_len and std.mem.eql(u8, v.title_buf[0..n], t[0..n])) return;
+        if (t.len == v.title_len and std.mem.eql(u8, v.title_buf[0..n], t[0..n])) return false;
         @memcpy(v.title_buf[0..n], t[0..n]);
         v.title_buf[n] = 0;
-        v.title_len = n;
+        v.title_len = t.len;
         label.setText(@ptrCast(&v.title_buf));
+        return true;
     }
 
     fn onRealize(w: *gtk.Widget, v: *TermView) callconv(.c) void {
