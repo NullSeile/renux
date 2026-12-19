@@ -3,6 +3,7 @@ const std = @import("std");
 const Server = @import("../rex/server.zig").Server;
 
 pub const Mode = union(enum) {
+    standby,
     new,
     creating,
     existing: []const u8,

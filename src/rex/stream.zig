@@ -335,6 +335,7 @@ pub const Stream = struct {
         }
         if (old) |o| o.destroy();
         s.applyColors();
+        if (s.server.only_window != null) s.server.notify(.terminal_ready, s.session_id);
     }
 
     /// The fallback screen, fetched as escape sequences after a snapshot failed to decode.

@@ -65,14 +65,22 @@ pub fn main(init: std.process.Init) !void {
     var args = init.minimal.args.iterate();
     _ = args.next();
     while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--prepare-single")) {
+            single = .standby;
+            break;
+        }
         if (std.mem.eql(u8, arg, "--single")) {
             if (args.next()) |id| {
                 if (!std.mem.startsWith(u8, id, "window:") or id.len == "window:".len or args.next() != null) {
                     std.debug.print("Usage: renux --single [window:ID]\n", .{});
                     std.process.exit(2);
                 }
+                if (@import("single_launch.zig").offer(io, "/proc/self/exe", id)) return;
                 single = .{ .existing = id };
-            } else single = .new;
+            } else {
+                if (@import("single_launch.zig").offer(io, "/proc/self/exe", "")) return;
+                single = .new;
+            }
             break;
         }
         if (std.mem.eql(u8, arg, "--version")) {

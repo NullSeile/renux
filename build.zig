@@ -65,6 +65,23 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "renux", .root_module = mod });
     b.installArtifact(exe);
 
+    if (target.result.os.tag == .linux) {
+        const launcher = b.createModule(.{
+            .root_source_file = b.path("src/single_launch.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        });
+        launcher.addImport("gio", gobject.module("gio2"));
+        launcher.addImport("glib", gobject.module("glib2"));
+        b.installArtifact(b.addExecutable(.{ .name = "renux-single", .root_module = launcher }));
+
+        const single = b.addSystemCommand(&.{ "xvfb-run", "-a", "python3", "scripts/test-single.py" });
+        single.step.dependOn(b.getInstallStep());
+        single.addDirectoryArg2(.{ .relative = .{ .base = .install_bin } }, .{ .suffix = "/renux", .make_absolute = true });
+        b.step("test-single", "Test standalone launches against isolated Rex and D-Bus").dependOn(&single.step);
+    }
+
     // The app icon and desktop entry, where Linux desktops look for them.
     b.installFile("data/icons/dev.renux.svg", "share/icons/hicolor/scalable/apps/dev.renux.svg");
     b.installFile("data/icons/dev.renux.png", "share/icons/hicolor/512x512/apps/dev.renux.png");

@@ -103,6 +103,12 @@ Super+Enter). Each launch creates its own session, separate from `renux --toggle
 Rex prefixes go straight to the terminal, so Ctrl+A moves to the start of the line in
 shells that use that shortcut. Single-key shortcuts still work.
 
+For faster launches on Linux, run `renux --prepare-single` once at desktop login and
+bind `renux-single` to your shortcut. This keeps one hidden window ready without
+connecting to Rex or starting a shell. Opening a local window uses it and prepares
+the next one. If none is ready, `renux-single` starts Renux normally. The launcher also
+accepts a full window ID, just like `renux --single`.
+
 To open an existing Rex window, choose **Open in Single Window** from its **⋯** menu
 in the sidebar, or run the same command from the palette for the current tab. From the
 shell, use `renux --single window:ID` with the full `window_id` from `rex window ls --json`.

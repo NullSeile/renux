@@ -26,7 +26,7 @@ pub const Session = struct {
     label: []u8,
 };
 
-pub const Change = enum { state, sessions, session_created, view, message, block, alert, keymap, hosts, bell, clipboard };
+pub const Change = enum { state, sessions, session_created, view, terminal_ready, message, block, alert, keymap, hosts, bell, clipboard };
 
 /// A key bound inside a Rex key mode, such as "resize".
 pub const ModeBinding = struct { mode: []const u8, keys: []const u8, action: []const u8, args: ?[]const u8 };
@@ -140,6 +140,7 @@ pub const Server = struct {
     views: std.StringHashMapUnmanaged(*view.SessionView) = .empty,
     /// Null for the full app, empty until a standalone client finds its window.
     only_window: ?[]u8 = null,
+    skip_initial_views: bool = false,
     /// Sessions whose view is being fetched, and whether to fetch once more afterwards.
     fetching: std.StringHashMapUnmanaged(bool) = .empty,
     attached: std.StringHashMapUnmanaged(void) = .empty,
@@ -259,7 +260,7 @@ pub const Server = struct {
         gpa.destroy(s);
     }
 
-    fn notify(s: *Server, what: Change, session_id: ?[]const u8) void {
+    pub fn notify(s: *Server, what: Change, session_id: ?[]const u8) void {
         if (s.observer) |o| o.changed(o.ctx, what, session_id);
     }
 
@@ -453,7 +454,10 @@ pub const Server = struct {
                 s.clearSessions();
                 for (json.array(json.get(payload, "attach_all"), "sessions")) |item| s.addSession(item);
                 s.dropViewsOfGoneSessions();
-                for (s.sessions.items) |session| s.refreshView(session.id, -1);
+                // A fresh standalone session can't be in this list. Its creation event
+                // fetches the layout we need, even if other clients create sessions too.
+                if (!s.skip_initial_views) for (s.sessions.items) |session| s.refreshView(session.id, -1);
+                s.skip_initial_views = false;
                 s.retries = 0;
                 s.setState(.online, "");
                 s.keepOnTailnet();

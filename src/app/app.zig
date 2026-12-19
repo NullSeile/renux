@@ -439,6 +439,7 @@ const Pick = struct {
 pub const App = struct {
     app: *adw.Application,
     single: ?standalone.Mode = null,
+    present_timer: c_uint = 0,
     window: *adw.ApplicationWindow = undefined,
     active_prompt: ?*ActivePrompt = null,
     toasts: *adw.ToastOverlay = undefined,
@@ -612,6 +613,12 @@ pub const App = struct {
     fn closingWindow(_: *gtk.Window, a: *App) callconv(.c) c_int {
         // GTK drops its inhibitor backend during shutdown, before that signal reaches us.
         a.awake.release(a.app.as(gtk.Application));
+        if (a.single != null) {
+            // Quit before GTK tears down the widgets. Initial Rex replies can still
+            // arrive during the last main-loop turn if the window is closed at once.
+            a.app.as(gio.Application).quit();
+            return 1;
+        }
         return 0;
     }
 
@@ -926,6 +933,24 @@ pub const App = struct {
         // The development hooks (screenshots, the test script) are only in `-Ddev` builds.
         if (build_options.dev) installShotHook(a);
 
+        a.watchConfig();
+        _ = gobject.Object.signals.notify.connect(win, *App, &activeChanged, a, .{ .detail = "is-active" });
+        if (a.single) |mode| if (mode == .standby) {
+            win.as(gtk.Widget).realize();
+            a.applyLook();
+            if (!@import("standby.zig").listen(a)) a.app.as(gio.Application).quit();
+            return;
+        };
+        a.startWindow();
+    }
+
+    pub fn openPrepared(a: *App, mode: standalone.Mode) void {
+        a.single = mode;
+        a.startWindow();
+    }
+
+    fn startWindow(a: *App) void {
+        const win = a.window.as(gtk.Window);
         // $RENUX_SERVER, for testing, names hosts to use without saving them, separated by commas.
         if (std.c.getenv("RENUX_SERVER")) |env| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(env), ',');
@@ -955,10 +980,16 @@ pub const App = struct {
         // When driven by tests, show the window without taking the keyboard from what the person
         // is using; otherwise their typing lands in Renux.
         const dev_shot = build_options.dev and std.c.getenv("RENUX_SHOT") != null;
-        if (dev_shot) win.as(gtk.Widget).setVisible(1) else if (a.single != null or settings.current.show_on_launch) win.present() else win.as(gtk.Widget).realize();
+        if (dev_shot) {
+            win.as(gtk.Widget).setVisible(1);
+        } else if (a.single != null) {
+            // Let the first screen arrive before GTK paints an empty window. Never wait
+            // on a slow connection or a non-terminal block to give the user a window.
+            win.as(gtk.Widget).realize();
+            a.present_timer = glib.timeoutAdd(40, &presentSingle, a);
+        } else if (settings.current.show_on_launch) win.present() else win.as(gtk.Widget).realize();
         @import("warm.zig").start(win.as(gtk.Window));
         _ = gobject.Object.signals.notify.connect(win, ?*anyopaque, &fullscreenChanged, null, .{ .detail = "fullscreened" });
-        a.watchConfig();
         // `renux --toggle` finds this process by its ID and signals it.
         if (!dev_shot and a.single == null) {
             @import("../main.zig").claimToggle();
@@ -970,7 +1001,13 @@ pub const App = struct {
         };
         if (a.single == null and !settings.current.welcomed and !dev_shot) @import("manage.zig").openWelcome(a);
         a.applyLook();
-        _ = gobject.Object.signals.notify.connect(win, *App, &activeChanged, a, .{ .detail = "is-active" });
+    }
+
+    fn presentSingle(ctx: ?*anyopaque) callconv(.c) c_int {
+        const a: *App = @ptrCast(@alignCast(ctx.?));
+        a.present_timer = 0;
+        a.window.as(gtk.Window).present();
+        return 0;
     }
 
     /// The desktop's button layout with every button on the left, such as "close" from GNOME's
@@ -1527,7 +1564,10 @@ pub const App = struct {
         };
         h.* = .{ .app = a, .label = host_label, .server = s, .workspace = ws, .page = page, .serial = a.next_page, .shot = gtk.WidgetPaintable.new(ws.root) };
         a.next_page += 1;
-        if (a.single != null) s.only_window = &.{};
+        if (a.single) |mode| {
+            s.only_window = &.{};
+            s.skip_initial_views = mode == .new;
+        }
         if (a.single == null or a.current == null) {
             s.observer = .{ .ctx = h, .changed = serverChanged };
             s.performer = .{ .ctx = h, .perform = perform };
@@ -1720,6 +1760,10 @@ pub const App = struct {
             else => {},
         };
         switch (what) {
+            .terminal_ready => if (here and a.present_timer != 0) {
+                _ = glib.Source.remove(a.present_timer);
+                _ = presentSingle(a);
+            },
             .state => {
                 if (here) {
                     a.applyTheme();
@@ -1921,7 +1965,7 @@ pub const App = struct {
                     return true;
                 },
             },
-            .failed => {},
+            .standby, .failed => {},
         }
         return false;
     }
@@ -4564,6 +4608,11 @@ pub const App = struct {
             },
             .single => |tab| {
                 const server = tab.host.server;
+                const id = std.fmt.bufPrintSentinel(&id_buf, "{s}", .{tab.window_id}, 0) catch return false;
+                if (@import("manage.zig").localServerUrl()) |local| {
+                    defer gpa.free(local);
+                    if (std.mem.eql(u8, local, server.url) and @import("../single_launch.zig").offer(@import("../main.zig").io, "/proc/self/exe", id)) return true;
+                }
                 const urls = if (server.keys_from) |local|
                     std.fmt.allocPrintSentinel(gpa, "{s},{s}", .{ server.url, local.url }, 0) catch return false
                 else
@@ -4571,7 +4620,7 @@ pub const App = struct {
                 defer gpa.free(urls);
                 env = glib.environSetenv(env, "RENUX_SERVER", urls.ptr, 1);
                 argv[1] = @constCast("--single");
-                argv[2] = (std.fmt.bufPrintSentinel(&id_buf, "{s}", .{tab.window_id}, 0) catch return false).ptr;
+                argv[2] = id.ptr;
             },
         }
         var err: ?*glib.Error = null;
