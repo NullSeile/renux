@@ -410,6 +410,7 @@ pub var term_opacity: f64 = 1;
 pub var card_stroke: u32 = 0;
 /// Told each time a pane has drawn, so the window's cursor layer can follow its cursor.
 pub var on_drawn: ?*const fn (v: *TermView) void = null;
+pub var on_title_changed: ?*const fn (v: *TermView) void = null;
 /// Set while the sidebar's edge is being dragged: panes keep the size their programs have, so
 /// text isn't laid out again at every step of the drag, and take the new size once at the end.
 pub var hold_sizes: bool = false;
@@ -641,12 +642,13 @@ const ShaderView = extern struct {
 /// One row's drawing, kept while the row's contents stay the same.
 const RowCache = struct { hash: u64 = 0, node: ?*gsk.RenderNode = null };
 
-// GTK caches a small fill mask by path identity. Rebuilding identical paths on every
-// redraw keeps adding masks to the atlas, even when only the text changed.
-const BackgroundPaths = struct {
+// GTK keys both fill and stroke masks by path identity. Keep recent shapes across
+// redraws: moving a highlight back and forth otherwise adds a mask at every step.
+const PathCache = struct {
     const limit = 24;
     const Equal = *const @TypeOf(gsk.Path.equal);
-    paths: [limit]*gsk.Path = undefined,
+    const Entry = struct { path: *gsk.Path, runs: usize };
+    entries: [limit]Entry = undefined,
     len: usize = 0,
 
     // gsk_path_equal arrived in GTK 4.22. Keep the old uncached drawing on earlier GTKs.
@@ -656,27 +658,62 @@ const BackgroundPaths = struct {
         return @ptrCast(std.c.dlsym(lib, "gsk_path_equal"));
     }
 
-    // Consume the new path and return one owned reference. Groups can change order
-    // or color; only the complete snapped geometry decides whether a path matches.
-    fn reuse(prev: *BackgroundPaths, path: *gsk.Path, equal: Equal) *gsk.Path {
-        for (prev.paths[0..prev.len], 0..) |old, i| {
-            if (equal(old, path) == 0) continue;
-            prev.len -= 1;
-            prev.paths[i] = prev.paths[prev.len];
-            path.unref();
-            return old;
+    // Promote a match and borrow it for this draw. The color and stroke style
+    // always come from the current cell, not the cache.
+    fn find(self: *PathCache, path: *gsk.Path, runs: usize, equal: Equal) ?*gsk.Path {
+        for (self.entries[0..self.len], 0..) |entry, i| {
+            if (entry.runs != runs or equal(entry.path, path) == 0) continue;
+            @memmove(self.entries[1..][0..i], self.entries[0..i]);
+            self.entries[0] = entry;
+            return entry.path;
         }
+        return null;
+    }
+
+    // Take ownership of one reference.
+    fn insert(self: *PathCache, path: *gsk.Path, runs: usize) void {
+        if (self.len == limit) self.truncate(limit - 1);
+        @memmove(self.entries[1..][0..self.len], self.entries[0..self.len]);
+        self.entries[0] = .{ .path = path, .runs = runs };
+        self.len += 1;
+    }
+
+    fn reuse(self: *PathCache, path: *gsk.Path, runs: usize, equal: ?Equal) *gsk.Path {
+        const same = equal orelse return path;
+        if (self.find(path, runs, same)) |hit| return hit;
+        self.insert(path.ref(), runs);
         return path;
     }
 
-    fn clear(self: *BackgroundPaths) void {
-        for (self.paths[0..self.len]) |path| path.unref();
-        self.len = 0;
+    // Defer insertion until all this grid's colors have been matched. At capacity
+    // one new first color could otherwise evict the next hit, and so on down the row.
+    fn background(self: *PathCache, path: *gsk.Path, runs: usize, equal: Equal, missing: *?*gsk.Path) *gsk.Path {
+        if (self.find(path, runs, equal)) |hit| return hit;
+        missing.* = path.ref();
+        return path;
+    }
+
+    // Keep the current grid as before, but not a history of whole checkerboards.
+    fn trimBackgrounds(self: *PathCache, current: usize) void {
+        if (current >= self.len) return;
+        var budget: usize = 256;
+        var keep = current;
+        for (self.entries[current..self.len]) |entry| {
+            if (entry.runs > budget) break;
+            budget -= entry.runs;
+            keep += 1;
+        }
+        self.truncate(keep);
+    }
+
+    fn truncate(self: *PathCache, len: usize) void {
+        for (self.entries[len..self.len]) |entry| entry.path.unref();
+        self.len = len;
     }
 };
 
-test "background paths follow geometry across reordered groups and release stale entries" {
-    const equal = BackgroundPaths.lookupEqual() orelse {
+test "recent paths follow geometry across redraws and release the least recently used shape" {
+    const equal = PathCache.lookupEqual() orelse {
         try std.testing.expect(gtk.getMinorVersion() < 22);
         return error.SkipZigTest;
     };
@@ -690,31 +727,69 @@ test "background paths follow geometry across reordered groups and release stale
             return b.freeToPath();
         }
     };
-    var prev: BackgroundPaths = .{};
-    defer prev.clear();
+    var cache: PathCache = .{};
+    defer cache.truncate(0);
     const a = S.path(0, 3);
-    const b = S.path(100, 3);
-    prev.paths[0] = a;
-    prev.paths[1] = b;
-    prev.paths[2] = S.path(200, 3);
-    prev.len = 3;
-    const moved = prev.reuse(S.path(0.5, 3), equal);
-    defer moved.unref();
-    const rounded = prev.reuse(S.path(0, 4), equal);
+    defer a.unref();
+    const b = S.path(0.5, 3);
+    defer b.unref();
+    try std.testing.expect(cache.reuse(a, 1, null) == a);
+    try std.testing.expectEqual(0, cache.len);
+    try std.testing.expect(cache.reuse(a, 1, equal) == a);
+    try std.testing.expect(cache.reuse(b, 1, equal) == b);
+    const rounded = S.path(0, 4);
     defer rounded.unref();
-    try std.testing.expectEqual(3, prev.len);
-    const reused = prev.reuse(S.path(100, 3), equal);
-    defer reused.unref();
-    try std.testing.expect(reused == b);
-    const first = prev.reuse(S.path(0, 3), equal);
-    defer first.unref();
-    try std.testing.expect(first == a);
-    try std.testing.expectEqual(1, prev.len);
-    prev.clear();
-    try std.testing.expectEqual(0, prev.len);
-    const same = S.path(100, 3);
+    try std.testing.expect(cache.reuse(rounded, 1, equal) == rounded);
+    for (3..PathCache.limit) |i| {
+        const p = S.path(@floatFromInt(i), 3);
+        defer p.unref();
+        _ = cache.reuse(p, 1, equal);
+        cache.trimBackgrounds(1);
+    }
+    const extra = S.path(100, 3);
+    defer extra.unref();
+    var missing: ?*gsk.Path = null;
+    try std.testing.expect(cache.background(extra, 1, equal, &missing) == extra);
+    const same = S.path(0, 3);
     defer same.unref();
-    try std.testing.expect(equal(same, reused) != 0);
+    var hit: ?*gsk.Path = null;
+    try std.testing.expect(cache.background(same, 1, equal, &hit) == a);
+    try std.testing.expect(hit == null);
+    cache.insert(missing.?, 1);
+    try std.testing.expectEqual(PathCache.limit, cache.len);
+    try std.testing.expect(cache.reuse(same, 1, equal) == a);
+    const evicted = S.path(0.5, 3);
+    defer evicted.unref();
+    try std.testing.expect(cache.reuse(evicted, 1, equal) == evicted);
+    cache.truncate(0);
+    try std.testing.expectEqual(0, cache.len);
+    try std.testing.expect(equal(a, same) != 0);
+}
+
+test "rounded box paths survive intervening rows without pinning large backgrounds" {
+    const equal = PathCache.lookupEqual() orelse return error.SkipZigTest;
+    var cache: PathCache = .{};
+    defer cache.truncate(0);
+    const a = boxdraw.roundedPath(0x256d, 1, 9, 20, .{ 1, 10 }).?;
+    defer a.unref();
+    _ = cache.reuse(a, 1, equal);
+    const other = boxdraw.roundedPath(0x256e, 1, 9, 20, .{ 1, 10 }).?;
+    defer other.unref();
+    try std.testing.expect(cache.reuse(other, 1, equal) == other);
+    const same = boxdraw.roundedPath(0x256d, 1, 9, 20, .{ 1, 10 }).?;
+    defer same.unref();
+    try std.testing.expect(cache.reuse(same, 1, equal) == a);
+    const builder = gsk.PathBuilder.new();
+    for (0..257) |i| builder.addRect(&.{ .f_origin = .{ .f_x = @floatFromInt(i * 2), .f_y = 0 }, .f_size = .{ .f_width = 1, .f_height = 20 } });
+    const dense = builder.freeToPath();
+    defer dense.unref();
+    _ = cache.reuse(dense, 257, equal);
+    cache.trimBackgrounds(1);
+    try std.testing.expect(cache.entries[0].path == dense);
+    _ = cache.reuse(same, 1, equal);
+    cache.trimBackgrounds(1);
+    try std.testing.expectEqual(1, cache.len);
+    try std.testing.expect(cache.entries[0].path == a);
 }
 
 /// The Rex key mode the client is in, such as "resize", or empty. Keys go to its bindings.
@@ -866,8 +941,9 @@ pub const TermView = struct {
     rows_cache: std.ArrayList(RowCache) = .empty,
     /// The drawings of the frame before, which a row that only moved takes its drawing from.
     rows_prev: std.ArrayList(RowCache) = .empty,
-    backgrounds: BackgroundPaths = .{},
-    path_equal: ?BackgroundPaths.Equal = null,
+    backgrounds: PathCache = .{},
+    corners: PathCache = .{},
+    path_equal: ?PathCache.Equal = null,
     layout: ?*pango.Layout = null,
     /// The letter spacing the layout was given, in pixels.
     spacing: f64 = 0,
@@ -1016,7 +1092,7 @@ pub const TermView = struct {
         const canvas = Canvas.new();
         v.* = .{
             .canvas = canvas,
-            .path_equal = BackgroundPaths.lookupEqual(),
+            .path_equal = PathCache.lookupEqual(),
             .server = server,
             .session_id = try gpa.dupe(u8, session_id),
             .block_id = try gpa.dupe(u8, block_id),
@@ -1142,7 +1218,7 @@ pub const TermView = struct {
         const v: *TermView = @ptrCast(@alignCast(ctx));
         if (perf_log and key_at != 0 and echo_at == 0) echo_at = glib.getMonotonicTime();
         if (v.copy_mode == null) v.queueOutput();
-        v.updateTitle();
+        v.updateLiveTitle();
     }
 
     fn queueOutput(v: *TermView) void {
@@ -1205,16 +1281,27 @@ pub const TermView = struct {
         return out[0..n];
     }
 
+    /// The terminal stream can deliver a new title after the control connection reported it.
+    pub fn updateLiveTitle(v: *TermView) void {
+        if (v.syncTitle() and !v.frozen) if (on_title_changed) |f| f(v);
+    }
+
     pub fn updateTitle(v: *TermView) void {
-        const label = v.title_label orelse return;
+        _ = v.syncTitle();
+    }
+
+    fn syncTitle(v: *TermView) bool {
+        // Workspace panes own a label even with headers hidden. Skip unattached views.
+        const label = v.title_label orelse return false;
         var buf: [256]u8 = undefined;
         const t = v.title(&buf);
         const n = @min(t.len, v.title_buf.len - 1);
-        if (n == v.title_len and std.mem.eql(u8, v.title_buf[0..n], t[0..n])) return;
+        if (t.len == v.title_len and std.mem.eql(u8, v.title_buf[0..n], t[0..n])) return false;
         @memcpy(v.title_buf[0..n], t[0..n]);
         v.title_buf[n] = 0;
-        v.title_len = n;
+        v.title_len = t.len;
         label.setText(@ptrCast(&v.title_buf));
+        return true;
     }
 
     fn onRealize(w: *gtk.Widget, v: *TermView) callconv(.c) void {
@@ -1509,7 +1596,8 @@ pub const TermView = struct {
 
     /// Forgets every row's drawing, such as when the font changes.
     pub fn dropRows(v: *TermView) void {
-        v.backgrounds.clear();
+        v.backgrounds.truncate(0);
+        v.corners.truncate(0);
         for (v.rows_cache.items) |e| if (e.node) |n| n.unref();
         v.rows_cache.clearRetainingCapacity();
         for (v.rows_prev.items) |e| if (e.node) |n| n.unref();
@@ -3493,7 +3581,7 @@ fn buildRow(v: *TermView, f: *const term_mod.Frame, y: usize, f_font: Font) ?*gs
                 defer path.unref();
                 const stroke = gsk.Stroke.new(@floatCast(boxdraw.lineThickness(v.cell_h)));
                 defer stroke.free();
-                sn.appendStroke(path, stroke, &rgba(color, alpha));
+                sn.appendStroke(v.corners.reuse(path, 1, v.path_equal), stroke, &rgba(color, alpha));
             } else {
                 const cr = sn.appendCairo(&.{ .f_origin = .{ .f_x = @floatCast(left - 1), .f_y = 0 }, .f_size = .{ .f_width = @floatCast(v.cell_w + 2), .f_height = @floatCast(v.cell_h) } });
                 setColor(cr, color, alpha);
@@ -3628,9 +3716,9 @@ fn drawBlocks(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f6
     }
 }
 
-fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f64, from: usize, rows: usize, h: f64, cache: ?*BackgroundPaths) void {
-    const Shape = struct { color: u32, builder: *gsk.PathBuilder };
-    var shapes: [BackgroundPaths.limit]Shape = undefined;
+fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, top: f64, from: usize, rows: usize, h: f64, cache: ?*PathCache) void {
+    const Shape = struct { color: u32, builder: *gsk.PathBuilder, runs: usize = 0, missing: ?*gsk.Path = null };
+    var shapes: [PathCache.limit]Shape = undefined;
     var n_shapes: usize = 0;
     const rounded = settings.current.rounded_selection;
     const radius: f64 = @min(settings.current.selection_radius, v.cell_h / 2);
@@ -3676,6 +3764,7 @@ fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, to
                 .f_origin = .{ .f_x = @floatCast(run_x0), .f_y = @floatCast(run_y0) },
                 .f_size = .{ .f_width = @floatCast(run_x1 - run_x0), .f_height = @floatCast(run_y1 - run_y0) },
             };
+            shape.runs += 1;
             if (!(rounded and sel)) {
                 shape.builder.addRect(&rect);
                 continue;
@@ -3699,20 +3788,15 @@ fn drawBackgrounds(v: *TermView, sn: *gtk.Snapshot, f: *const term_mod.Frame, to
             shape.builder.addRoundedRect(&rr);
         }
     }
-    var next: BackgroundPaths = .{};
-    for (shapes[0..n_shapes]) |sh| {
-        var path = sh.builder.freeToPath();
-        if (cache) |prev| {
-            path = prev.reuse(path, v.path_equal.?);
-            next.paths[next.len] = path;
-            next.len += 1;
-        }
-        sn.appendFill(path, .winding, &rgba(sh.color, 1));
-        if (cache == null) path.unref();
+    for (shapes[0..n_shapes]) |*sh| {
+        const path = sh.builder.freeToPath();
+        defer path.unref();
+        const fill = if (cache) |c| c.background(path, sh.runs, v.path_equal.?, &sh.missing) else path;
+        sn.appendFill(fill, .winding, &rgba(sh.color, 1));
     }
-    if (cache) |prev| {
-        prev.clear();
-        prev.* = next;
+    if (cache) |c| {
+        for (shapes[0..n_shapes]) |sh| if (sh.missing) |path| c.insert(path, sh.runs);
+        c.trimBackgrounds(n_shapes);
     }
     if (!rounded) return;
     // The corners inside the selection's outline, where one line of it reaches further than

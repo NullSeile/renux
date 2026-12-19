@@ -625,7 +625,8 @@ pub const Server = struct {
         if (eql(name, "program_status_changed") or eql(name, "program_status_removed")) {
             // A pane holds several records, a parent's and its children's, and an event tells of
             // one. Which counts now is the server's to say, so its whole list is read again.
-            s.readStatus(session_id, block, true);
+            // Nothing has changed locally yet. Notify from the reply, not twice per event.
+            return s.readStatus(session_id, block, true);
         } else if (eql(name, "process_changed")) {
             s.setProgram(b, json.get(fields, "foreground"));
         } else if (eql(name, "pwd_changed")) {
@@ -689,18 +690,31 @@ pub const Server = struct {
         s.notify(.alert, block_id);
     }
 
-    fn setStatus(_: *Server, b: *BlockInfo, record: ?json.Value) void {
-        const r = record orelse return;
-        const state = json.str(r, "state") orelse return;
+    fn setStatus(_: *Server, b: *BlockInfo, r: json.Value) bool {
+        const state = json.str(r, "state") orelse return false;
         const was = if (b.has_status) b.status else .other;
+        const status: StatusKind = if (eql(state, "working")) .working else if (eql(state, "blocked")) .blocked else if (eql(state, "done")) .done else if (eql(state, "error")) .failed else .other;
+        const progress: ?i32 = if (json.int(r, "progress")) |p| @intCast(std.math.clamp(p, 0, 100)) else b.progress;
+        var changed = !b.has_status or status != was or progress != b.progress or b.since == 0;
+        inline for (.{
+            .{ &b.status_app, json.str(r, "effective_app") orelse json.str(r, "app") },
+            .{ &b.status_kind, json.str(r, "kind") },
+            .{ &b.message, json.str(r, "msg") },
+            .{ &b.task, json.str(r, "title") },
+        }) |field| {
+            const old = field[0].*;
+            const new = field[1];
+            const same = if (old) |v| new != null and eql(v, new.?) else new == null;
+            if (!same) {
+                setStr(field[0], new);
+                changed = true;
+            }
+        }
         b.has_status = true;
-        b.status = if (eql(state, "working")) .working else if (eql(state, "blocked")) .blocked else if (eql(state, "done")) .done else if (eql(state, "error")) .failed else .other;
-        setStr(&b.status_app, json.str(r, "effective_app") orelse json.str(r, "app"));
-        setStr(&b.status_kind, json.str(r, "kind"));
-        setStr(&b.message, json.str(r, "msg"));
-        setStr(&b.task, json.str(r, "title"));
-        if (json.int(r, "progress")) |p| b.progress = @intCast(std.math.clamp(p, 0, 100));
-        if (b.status != was or b.since == 0) b.since = glib.getMonotonicTime();
+        b.status = status;
+        b.progress = progress;
+        if (status != was or b.since == 0) b.since = glib.getMonotonicTime();
+        return changed;
     }
 
     /// What to call a program: the name it was started by when its file is named for its version,
@@ -803,15 +817,18 @@ pub const Server = struct {
 
     /// Takes the most pressing of a pane's records as its status, or none when it has no record
     /// left, and when that is news marks the pane and raises the alert for it.
-    fn applyStatus(s: *Server, b: *BlockInfo, session_id: []const u8, block: []const u8, best: ?json.Value, announce: bool) void {
+    fn applyStatus(s: *Server, b: *BlockInfo, session_id: []const u8, block: []const u8, best: ?json.Value, announce: bool) bool {
         const had = b.has_status;
         const was = b.status;
-        if (best) |rec| s.setStatus(b, rec) else {
+        const rec = best orelse {
+            const changed = had or was != .other or b.message != null;
             b.has_status = false;
             b.status = .other;
             setStr(&b.message, null);
-        }
-        if (!announce or !b.has_status or (had and b.status == was)) return;
+            return changed;
+        };
+        if (!s.setStatus(b, rec)) return false;
+        if (!announce or (had and b.status == was)) return true;
         if (b.status == .done or b.status == .blocked or b.status == .failed) b.attention = true;
         var buf: [256]u8 = undefined;
         const who = b.status_app orelse "A program";
@@ -824,6 +841,7 @@ pub const Server = struct {
             s.alert_kind = if (b.status == .done) .done else .failed;
             s.raiseAlert(session_id, block, std.fmt.bufPrint(&buf, "{s} {s}", .{ who, if (b.status == .done) "finished" else "failed" }) catch "A program finished");
         }
+        return true;
     }
 
     /// Reads what a block runs, where, and its status, once per connection that could have
@@ -872,13 +890,63 @@ pub const Server = struct {
                         best_rank = rank;
                     }
                 }
-                s.applyStatus(b, d.session_id, d.block_id, best, d.announce);
+                const changed = s.applyStatus(b, d.session_id, d.block_id, best, d.announce);
+                if (d.announce and !changed) return;
             },
             .title => setStr(&b.title, json.str(payload, "title")),
             .process => s.setProgram(b, json.get(payload, "foreground")),
             .pwd => setStr(&b.folder, json.str(payload, "pwd")),
         }
         s.notify(.block, d.block_id);
+    }
+
+    test "only changed program reports notify, including detail-only changes and removals" {
+        const Counts = struct {
+            blocks: usize = 0,
+            alerts: usize = 0,
+            fn changed(ctx: *anyopaque, what: Change, _: ?[]const u8) void {
+                const counts: *@This() = @ptrCast(@alignCast(ctx));
+                if (what == .block) counts.blocks += 1;
+                if (what == .alert) counts.alerts += 1;
+            }
+        };
+        var counts: Counts = .{};
+        var s: Server = .{ .url = &.{}, .client_label = &.{}, .observer = .{ .ctx = &counts, .changed = Counts.changed } };
+        defer s.alert_text.deinit(gpa);
+        defer s.alert_session.deinit(gpa);
+        defer s.alert_block.deinit(gpa);
+        defer s.blocks.deinit(gpa);
+        try s.blocks.put(gpa, "b", .{});
+        const b = s.blockInfo("b").?;
+        defer b.deinit();
+        const event = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+            \\{"name":"program_status_changed","block_id":"b"}
+        , .{});
+        defer event.deinit();
+        b.details = .read;
+        s.handleBlockEvent("s", event.value); // Disconnected: retry later, no local change yet.
+        try std.testing.expect(b.details == .unread and counts.blocks == 0);
+        var d: DetailFor = .{ .session_id = @constCast("s"), .block_id = @constCast("b"), .which = .status, .announce = true };
+        const replies = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+            \\[{"records":[{"state":"working","app":"pi"}]},
+            \\ {"records":[{"state":"working","app":"pi","msg":"new"}]},
+            \\ {"records":[{"state":"working","app":"pi","msg":"new","progress":12}]},
+            \\ {"records":[{"state":"working"},{"state":"blocked","kind":"question"}]},
+            \\ {"records":[{"state":"blocked","kind":"permission"}]},
+            \\ {"records":[{"state":"blocked","kind":"permission","title":"task"}]},
+            \\ {"records":[{"state":"blocked","kind":"permission","title":"task","effective_app":"pi"}]},
+            \\ {"records":[]}]
+        , .{});
+        defer replies.deinit();
+        for (replies.value.array.items, 1..) |reply_data, i| {
+            for (0..2) |_| s.gotDetail(&d, .{ .ok = reply_data });
+            try std.testing.expectEqual(i, counts.blocks);
+        }
+        try std.testing.expectEqual(1, counts.alerts);
+        try std.testing.expect(!b.has_status and b.attention and b.progress == 12);
+        d.announce = false; // A full detail read still notifies even when unchanged.
+        s.gotDetail(&d, .{ .ok = null });
+        try std.testing.expectEqual(replies.value.array.items.len + 1, counts.blocks);
     }
 
     fn listed(s: *Server, _: *void, r: Result) void {

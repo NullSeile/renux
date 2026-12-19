@@ -868,6 +868,7 @@ pub const App = struct {
         a.cursor_layer = cursor_layer.CursorLayer.new().as(gtk.Widget);
         cursor_layer.current = &cursorPane;
         termview.on_drawn = &paneDrawn;
+        termview.on_title_changed = &paneTitleChanged;
         @import("../ui/workspace.zig").drawn = &panesDrawn;
         layered.addOverlay(a.cursor_layer);
         layered.addOverlay(corner.as(gtk.Widget));
@@ -1729,7 +1730,7 @@ pub const App = struct {
                 if (h.server.blockInfo(block)) |info| if (info.attention and a.lookingAt(h, block)) h.server.clearAttention(block);
                 h.workspace.blockChanged(block);
                 a.overview.blockChanged(h, block);
-                a.refreshRows();
+                a.refreshRows(.{ .host = h, .block = block }, .all);
                 a.activity.changed();
                 a.board.changed();
                 a.updateEye();
@@ -2008,6 +2009,8 @@ pub const App = struct {
             w.unread = false;
             a.sidebar_stale = true;
         }
+        // A parked terminal may already have its title when its pane comes on screen.
+        if (!a.sidebar_stale and !a.agents_only) a.refreshRows(null, .titles);
     }
 
     test "an unread window stays marked until its next visit" {
@@ -3029,16 +3032,19 @@ pub const App = struct {
     }
 
     /// Updates row titles and tiles in place, since block details change often.
-    fn refreshRows(a: *App) void {
+    fn refreshRows(a: *App, changed: ?struct { host: *Host, block: []const u8 }, update: enum { titles, all }) void {
         // Agent rows are written from their panes, not their windows; the sidebar's own pass
         // updates them where they are.
         if (a.agents_only) return a.rebuildSidebar();
         for (a.rows.items) |r| if (r) |row| {
+            if (changed) |c| if (row.host != c.host) continue;
             const v = row.host.server.sessionView(row.session_id) orelse continue;
             const w = v.window(row.window_id) orelse continue;
+            // The tile also draws the other panes' programs and the most urgent dot.
+            if (changed) |c| if (!eqlOpt(w.focused_block_id, c.block) and w.findBlock(c.block) == null) continue;
             var buf: [256]u8 = undefined;
-            if (row.label) |l| l.setText(rowTitle(row.host, &buf, w, v).ptr);
-            if (row.tile) |t| t.queueDraw();
+            setLabel(row.label, rowTitle(row.host, &buf, w, v));
+            if (update == .all) if (row.tile) |t| t.queueDraw();
         };
     }
 
@@ -5407,7 +5413,7 @@ pub const App = struct {
 
     pub fn redrawAll(a: *App) void {
         for (a.hosts.items) |h| h.workspace.redraw();
-        a.refreshRows();
+        a.refreshRows(null, .all);
     }
 
     fn newWindowIn(a: *App, session_id: []const u8) void {
@@ -5771,6 +5777,14 @@ fn cursorPane() ?*termview.TermView {
 fn panesDrawn(ws: *@import("../ui/workspace.zig").Workspace) void {
     const a = mode_app orelse return;
     if (a.workspace == ws) a.frost();
+}
+
+fn paneTitleChanged(v: *termview.TermView) void {
+    const a = mode_app orelse return;
+    if (a.agents_only) return;
+    const h = a.hostOf(v.server) orelse return;
+    const pane = h.workspace.paneOf(v.block_id) orelse return;
+    if (pane.term == v) a.refreshRows(.{ .host = h, .block = v.block_id }, .titles);
 }
 
 fn paneDrawn(v: *termview.TermView) void {
