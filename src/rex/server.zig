@@ -26,7 +26,7 @@ pub const Session = struct {
     label: []u8,
 };
 
-pub const Change = enum { state, sessions, view, message, block, alert, keymap, hosts, bell, clipboard };
+pub const Change = enum { state, sessions, session_created, view, message, block, alert, keymap, hosts, bell, clipboard };
 
 /// A key bound inside a Rex key mode, such as "resize".
 pub const ModeBinding = struct { mode: []const u8, keys: []const u8, action: []const u8, args: ?[]const u8 };
@@ -1811,7 +1811,15 @@ pub const Server = struct {
         s.call("session.create", .{
             .label = label,
             .initial_windows = &[_]@TypeOf(.{ .layout = shell_layout }){.{ .layout = shell_layout }},
-        }, void, {}, acted);
+        }, void, {}, createdSession);
+    }
+
+    fn createdSession(s: *Server, _: *void, r: Result) void {
+        // Only the reply identifies a session we asked for. Every client gets the event.
+        switch (r) {
+            .ok => |p| s.notify(.session_created, json.str(p, "session_id") orelse return),
+            .err => |e| s.showMessage(e.message),
+        }
     }
 
     pub fn destroySession(s: *Server, session_id: []const u8) void {
@@ -2270,6 +2278,33 @@ test "repeated prefetch leaves room for a switch and never evicts parked termina
     std.mem.reverse(view.Block, blocks);
     s.readyTerminals("s", null);
     try std.testing.expect(s.streams.contains("b0") and !s.streams.contains(blocks[0].id));
+}
+
+test "only our create reply asks to open a session, not another client's announcement" {
+    const Watch = struct {
+        opened: ?[]const u8 = null,
+        fn changed(ctx: *anyopaque, what: Change, id: ?[]const u8) void {
+            const watch: *@This() = @ptrCast(@alignCast(ctx));
+            if (what == .session_created) watch.opened = id;
+        }
+    };
+    var watch: Watch = .{};
+    var c: Control = .{ .socket = undefined, .listener = undefined, .label = undefined, .version = undefined, .token = null, .revision = control.api_revision, .socket_done = true };
+    defer c.pending.deinit(gpa);
+    var s: Server = .{ .url = &.{}, .client_label = &.{}, .control = &c, .observer = .{ .ctx = &watch, .changed = Watch.changed } };
+    defer s.sessions.deinit(gpa);
+    defer s.clearSessions();
+    defer freeKeys(&s.fetching);
+    const event = try std.json.parseFromSlice(json.Value, std.testing.allocator, "{\"session\":{\"session_id\":\"other\"}}", .{});
+    defer event.deinit();
+    Server.onEvent(&s, &c, "session_created", event.value);
+    try std.testing.expect(s.hasSession("other") and watch.opened == null);
+
+    const reply = try std.json.parseFromSlice(json.Value, std.testing.allocator, "{\"session_id\":\"ours\"}", .{});
+    defer reply.deinit();
+    var unused: void = {};
+    Server.createdSession(&s, &unused, .{ .ok = reply.value });
+    try std.testing.expectEqualStrings("ours", watch.opened.?);
 }
 
 test "refreshing an empty session list clears stale sessions" {
