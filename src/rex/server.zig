@@ -138,6 +138,8 @@ pub const Server = struct {
     warned_old: bool = false,
     sessions: std.ArrayList(Session) = .empty,
     views: std.StringHashMapUnmanaged(*view.SessionView) = .empty,
+    /// Null for the full app, empty until a standalone client finds its window.
+    only_window: ?[]u8 = null,
     /// Sessions whose view is being fetched, and whether to fetch once more afterwards.
     fetching: std.StringHashMapUnmanaged(bool) = .empty,
     attached: std.StringHashMapUnmanaged(void) = .empty,
@@ -251,6 +253,7 @@ pub const Server = struct {
         if (s.reconnect_token) |t| gpa.free(t);
         if (s.rex_version) |v| gpa.free(v);
         if (s.platform) |v| gpa.free(v);
+        if (s.only_window) |id| gpa.free(id);
         gpa.free(s.url);
         gpa.free(s.client_label);
         gpa.destroy(s);
@@ -619,6 +622,11 @@ pub const Server = struct {
 
     fn handleBlockEvent(s: *Server, session_id: []const u8, payload: json.Value) void {
         const block = json.str(payload, "block_id") orelse return;
+        if (s.only_window) |id| {
+            const v = s.sessionView(session_id) orelse return;
+            const w = v.window(id) orelse return;
+            if (w.findBlock(block) == null) return;
+        }
         const name = json.str(payload, "name") orelse return;
         const fields = json.get(payload, "payload");
         const b = s.infoFor(block) orelse return;
@@ -903,11 +911,6 @@ pub const Server = struct {
         const action = json.str(payload, "action") orelse "";
         const args = json.get(payload, "args");
         const session_id = json.str(args, "session_id") orelse json.str(payload, "session_id");
-        if (eql(action, "session.select")) {
-            if (json.str(args, "window_id")) |w| if (session_id) |sid| s.focusWindow(sid, w);
-            if (s.performer) |p| _ = p.perform(p.ctx, action, args, session_id);
-            return s.reply(call_id, null, null);
-        }
         if (s.performer) |p| if (p.perform(p.ctx, action, args, session_id)) return s.reply(call_id, null, null);
         s.reply(call_id, "not_supported", "Renux can't do that yet");
     }
@@ -1070,7 +1073,10 @@ pub const Server = struct {
             return;
         };
         // A session whose last window just closed has nothing left in it, and goes too.
-        const emptied = v.windows.len == 0 and if (s.views.get(v.session_id)) |old| old.windows.len > 0 else false;
+        const emptied = v.windows.len == 0 and if (s.views.get(v.session_id)) |old|
+            (if (s.only_window) |id| old.window(id) != null else old.windows.len > 0)
+        else
+            false;
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
         if (entry.found_existing) {
             const old = entry.value_ptr.*;
@@ -1089,10 +1095,24 @@ pub const Server = struct {
             session.label = copy;
             s.notify(.sessions, null);
         };
-        for (v.windows) |w| for (w.layers) |l| for (l.blocks) |blk| if (blk.isTerminal()) s.readDetails(v.session_id, blk.id);
+        for (v.windows) |*w| {
+            if (s.only_window) |id| if (!eql(w.id, id)) continue;
+            s.readWindowDetails(v.session_id, w);
+        }
         if (s.tracksSpawns()) _ = lineage.viewChanged(v);
         s.notify(.view, v.session_id);
         if (emptied) s.destroySession(v.session_id);
+    }
+
+    /// The first view arrived before we knew which window to watch.
+    pub fn pinWindow(s: *Server, session_id: []const u8, window_id: []const u8) void {
+        setStr(&s.only_window, window_id);
+        const v = s.sessionView(session_id) orelse return;
+        s.readWindowDetails(session_id, v.window(window_id) orelse return);
+    }
+
+    fn readWindowDetails(s: *Server, session_id: []const u8, w: *const view.Window) void {
+        for (w.layers) |l| for (l.blocks) |blk| if (blk.isTerminal()) s.readDetails(session_id, blk.id);
     }
 
     // Terminals.
@@ -1817,8 +1837,11 @@ pub const Server = struct {
     fn createdSession(s: *Server, _: *void, r: Result) void {
         // Only the reply identifies a session we asked for. Every client gets the event.
         switch (r) {
-            .ok => |p| s.notify(.session_created, json.str(p, "session_id") orelse return),
-            .err => |e| s.showMessage(e.message),
+            .ok => |p| s.notify(.session_created, json.str(p, "session_id")),
+            .err => |e| {
+                s.showMessage(e.message);
+                s.notify(.session_created, null);
+            },
         }
     }
 
@@ -2248,6 +2271,28 @@ test "an unread reminder follows its window through a fresh view and ends with i
     s.applyView(changes[2]);
     s.applyView(changes[3]);
     try std.testing.expect(!s.sessionView("s").?.window("a").?.unread);
+}
+
+test "a standalone client ignores events from other windows in the same session" {
+    const s = try gpa.create(Server);
+    s.* = .{ .url = &.{}, .client_label = &.{}, .only_window = &.{} };
+    defer s.destroy();
+    const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\[{"session_id":"s","windows":[
+        \\  {"window_id":"one","layers":[{"blocks":[{"block_id":"a"}]}]},
+        \\  {"window_id":"two","layers":[{"blocks":[{"block_id":"b"}]}]}]},
+        \\ {"block_id":"a","name":"bell"},{"block_id":"b","name":"bell"}]
+    , .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    const v = (try view.parse(items[0])).?;
+    try s.views.put(gpa, v.session_id, v);
+    s.handleBlockEvent("s", items[1]);
+    try std.testing.expect(s.blocks.count() == 0);
+    s.pinWindow("s", "one");
+    s.handleBlockEvent("s", items[1]);
+    s.handleBlockEvent("s", items[2]);
+    try std.testing.expect(s.blockInfo("a").?.attention and s.blockInfo("b") == null);
 }
 
 test "repeated prefetch leaves room for a switch and never evicts parked terminals" {

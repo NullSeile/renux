@@ -61,8 +61,20 @@ fn toggleTarget() ?std.c.pid_t {
 pub fn main(init: std.process.Init) !void {
     io = init.io;
     // `renux --toggle`, for a desktop shortcut: shows or hides the running Renux.
+    var single: ?@import("app/single.zig").Mode = null;
     var args = init.minimal.args.iterate();
+    _ = args.next();
     while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--single")) {
+            if (args.next()) |id| {
+                if (!std.mem.startsWith(u8, id, "window:") or id.len == "window:".len or args.next() != null) {
+                    std.debug.print("Usage: renux --single [window:ID]\n", .{});
+                    std.process.exit(2);
+                }
+                single = .{ .existing = id };
+            } else single = .new;
+            break;
+        }
         if (std.mem.eql(u8, arg, "--version")) {
             const text = "renux " ++ @import("build_options").version ++ "\n";
             _ = std.c.write(1, text.ptr, text.len);
@@ -82,6 +94,7 @@ pub fn main(init: std.process.Init) !void {
     @import("terminal/fonts.zig").registerBundled();
     if (@import("builtin").os.tag == .macos and std.c.getenv("RENUX_NOFOCUS") != null) @import("platform/macos.zig").neverActivate();
     const app = try App.create();
+    app.single = single;
     const code = app.run();
     @import("rex/forward.zig").shutdown();
     @import("rex/fetch.zig").shutdown();
@@ -94,6 +107,7 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = App;
     _ = @import("app/awake.zig");
+    _ = @import("app/single.zig");
     _ = @import("app/agent_tracker.zig");
     _ = @import("rex/agent_watch.zig");
     _ = @import("rex/agent_pull.zig");

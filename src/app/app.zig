@@ -13,6 +13,7 @@ const gsk = @import("gsk");
 const pango = @import("pango");
 const adw = @import("adw");
 const server_mod = @import("../rex/server.zig");
+const standalone = @import("single.zig");
 const updates = @import("../rex/updates.zig");
 const view = @import("../rex/view.zig");
 const lineage = @import("../rex/lineage.zig");
@@ -437,6 +438,7 @@ const Pick = struct {
 
 pub const App = struct {
     app: *adw.Application,
+    single: ?standalone.Mode = null,
     window: *adw.ApplicationWindow = undefined,
     active_prompt: ?*ActivePrompt = null,
     toasts: *adw.ToastOverlay = undefined,
@@ -621,7 +623,7 @@ pub const App = struct {
         // GTK may have reset it while starting up.
         if (builtin.os.tag == .macos and std.c.getenv("RENUX_NOFOCUS") != null) @import("../platform/macos.zig").neverActivate();
         settings.load();
-        Server.updateSpawnTracking();
+        if (a.single == null) Server.updateSpawnTracking();
         // Asked before Renux forces a scheme of its own, while libadwaita still reports the
         // desktop's preference: dark only when the desktop prefers dark.
         if (builtin.os.tag != .macos) linux_dark = adw.StyleManager.getDefault().getDark() != 0;
@@ -920,37 +922,45 @@ pub const App = struct {
         if (builtin.os.tag == .macos) {
             _ = glib.timeoutAddSeconds(3, &appearanceTick, a);
         } else a.watchAppearance();
-        @import("../ui/workspace.zig").show_headers = settings.current.show_headers;
-        a.markHeaders();
+        a.headersChanged();
         // The development hooks (screenshots, the test script) are only in `-Ddev` builds.
         if (build_options.dev) installShotHook(a);
 
         // $RENUX_SERVER, for testing, names hosts to use without saving them, separated by commas.
         if (std.c.getenv("RENUX_SERVER")) |env| {
             var it = std.mem.tokenizeScalar(u8, std.mem.span(env), ',');
-            while (it.next()) |url| if (a.addHost(settings.labelFor(url), url)) |h| {
-                h.temporary = true;
-            };
-        } else for (settings.current.hosts.items) |h| _ = a.addHost(h.label, h.url);
+            while (it.next()) |url| {
+                // A remote standalone window can also need the local host's keymap.
+                if (a.single != null) if (a.current) |h| {
+                    if (!settings.current.local_keys or !h.remote() or h.server.keys_from != null) break;
+                    if (!std.mem.startsWith(u8, url, "unix://")) continue;
+                };
+                if (a.addHost(settings.labelFor(url), url)) |h| h.temporary = true;
+            }
+        } else if (a.single == null) for (settings.current.hosts.items) |h| {
+            _ = a.addHost(h.label, h.url);
+        };
         // With no server set, use this computer's own, as the rex command does; connecting
         // starts it when it isn't running.
         if (a.hosts.items.len == 0) if (@import("manage.zig").localServerUrl()) |url| {
             defer gpa.free(url);
-            settings.addHost(settings.labelFor(url), url);
+            if (a.single == null) settings.addHost(settings.labelFor(url), url);
             _ = a.addHost(settings.labelFor(url), url);
         };
         updates_app = a;
         updates.changed = &updateKnown;
-        if (a.hosts.items.len == 0) a.stack.setVisibleChildName("connect");
+        if (a.hosts.items.len == 0) {
+            if (a.single != null) a.singleError("Install Rex to open a local window") else a.stack.setVisibleChildName("connect");
+        }
         // When driven by tests, show the window without taking the keyboard from what the person
         // is using; otherwise their typing lands in Renux.
         const dev_shot = build_options.dev and std.c.getenv("RENUX_SHOT") != null;
-        if (dev_shot) win.as(gtk.Widget).setVisible(1) else if (settings.current.show_on_launch) win.present() else win.as(gtk.Widget).realize();
+        if (dev_shot) win.as(gtk.Widget).setVisible(1) else if (a.single != null or settings.current.show_on_launch) win.present() else win.as(gtk.Widget).realize();
         @import("warm.zig").start(win.as(gtk.Window));
         _ = gobject.Object.signals.notify.connect(win, ?*anyopaque, &fullscreenChanged, null, .{ .detail = "fullscreened" });
         a.watchConfig();
         // `renux --toggle` finds this process by its ID and signals it.
-        if (!dev_shot) {
+        if (!dev_shot and a.single == null) {
             @import("../main.zig").claimToggle();
             _ = @import("glibunix").signalAdd(@backingInt(std.posix.SIG.USR1), &toggleSignal, a);
         }
@@ -958,7 +968,7 @@ pub const App = struct {
             FrameLog.watch(clock);
             FrameLog.watchPointer(win.as(gtk.Widget));
         };
-        if (!settings.current.welcomed and !dev_shot) @import("manage.zig").openWelcome(a);
+        if (a.single == null and !settings.current.welcomed and !dev_shot) @import("manage.zig").openWelcome(a);
         a.applyLook();
         _ = gobject.Object.signals.notify.connect(win, *App, &activeChanged, a, .{ .detail = "is-active" });
     }
@@ -1429,7 +1439,7 @@ pub const App = struct {
 
     /// Where the corner's buttons end, in window coordinates.
     fn cornerRight(a: *App) f64 {
-        if (a.bare) return 0;
+        if (a.bare or a.single != null) return 0;
         const width: f64 = @floatFromInt(a.corner.getWidth());
         const root = a.corner.getRoot() orelse return width;
         var x: f64 = 0;
@@ -1517,9 +1527,12 @@ pub const App = struct {
         };
         h.* = .{ .app = a, .label = host_label, .server = s, .workspace = ws, .page = page, .serial = a.next_page, .shot = gtk.WidgetPaintable.new(ws.root) };
         a.next_page += 1;
-        s.observer = .{ .ctx = h, .changed = serverChanged };
-        s.performer = .{ .ctx = h, .perform = perform };
-        s.prompt_presenter = .{ .ctx = h, .show = showPrompt, .dismiss = dismissPrompt };
+        if (a.single != null) s.only_window = &.{};
+        if (a.single == null or a.current == null) {
+            s.observer = .{ .ctx = h, .changed = serverChanged };
+            s.performer = .{ .ctx = h, .perform = perform };
+            s.prompt_presenter = .{ .ctx = h, .show = showPrompt, .dismiss = dismissPrompt };
+        }
         _ = a.stack.addNamed(ws.root, h.page.ptr);
         a.hosts.appendAssumeCapacity(h);
         a.remoteOptionsChanged();
@@ -1617,7 +1630,7 @@ pub const App = struct {
 
     /// Shows a host's sessions in the content area.
     pub fn selectHost(a: *App, h: *Host) void {
-        if (a.current == h) return;
+        if (a.current == h or (a.single != null and a.current != null)) return;
         a.current = h;
         a.server = h.server;
         a.workspace = h.workspace;
@@ -1689,8 +1702,21 @@ pub const App = struct {
         // Runs even for background hosts and a closed block's final notification.
         if (what == .block or what == .view or what == .sessions or what == .state) {
             a.awakeChanged();
-            if (!h.remote()) a.agent_tracker.sync(a);
+            if (a.single == null and !h.remote()) a.agent_tracker.sync(a);
         }
+        if (a.single != null) switch (what) {
+            .hosts => return,
+            .alert => if (!h.workspace.isShown(h.server.alert_block.items)) return,
+            .block => {
+                const block = session_id orelse return;
+                if (h.workspace.isShown(block)) {
+                    h.workspace.blockChanged(block);
+                    a.singleTitle();
+                }
+                return;
+            },
+            else => {},
+        };
         switch (what) {
             .state => {
                 if (here) {
@@ -1701,6 +1727,10 @@ pub const App = struct {
                 a.announceUpdate();
             },
             .session_created => if (here) {
+                if (session_id == null) {
+                    if (a.single != null) a.singleError("Couldn’t create a Rex session");
+                    return;
+                }
                 setSlot(&a.pending_session, session_id);
                 _ = a.ensureSelection();
             },
@@ -1818,6 +1848,7 @@ pub const App = struct {
     }
 
     fn showState(a: *App) void {
+        if (a.single) |mode| if (mode == .failed) return;
         const s = a.server orelse return;
         switch (s.state) {
             .online => {
@@ -1852,10 +1883,60 @@ pub const App = struct {
         }
     }
 
+    fn singleError(a: *App, message: [:0]const u8) void {
+        std.log.err("{s}", .{message});
+        a.single = .failed;
+        a.status.setTitle(message.ptr);
+        a.status.setDescription(null);
+        a.retry_button.as(gtk.Widget).setVisible(0);
+        a.stack.setVisibleChildName("status");
+    }
+
+    fn selectSingle(a: *App, s: *Server, mode: standalone.Mode) bool {
+        if (s.state != .online) return false;
+        switch (mode) {
+            .new => {
+                // A reconnect must never submit a second create request.
+                a.single = .creating;
+                s.createSession("");
+            },
+            .pinned => {
+                if (a.shownWindow() == null) {
+                    a.app.as(gio.Application).quit();
+                    return true;
+                }
+            },
+            .creating, .existing => switch (standalone.find(mode, s, a.pending_session)) {
+                .wait => {},
+                .missing => a.singleError("Rex window not found"),
+                .show => |target_window| {
+                    setSlot(&a.session_id, target_window.session);
+                    setSlot(&a.window_id, target_window.window);
+                    setSlot(&a.pending_session, null);
+                    a.single = .pinned;
+                    s.pinWindow(target_window.session, target_window.window);
+                    a.showSelected();
+                    return true;
+                },
+            },
+            .failed => {},
+        }
+        return false;
+    }
+
+    fn singleTitle(a: *App) void {
+        const h = a.current orelse return;
+        const v = h.server.sessionView(a.session_id orelse return) orelse return;
+        const w = v.window(a.window_id orelse return) orelse return;
+        var buf: [256]u8 = undefined;
+        a.window.as(gtk.Window).setTitle(rowTitle(h, &buf, w, v).ptr);
+    }
+
     /// Picks a session and window to show when none is picked or the picked one went away.
     /// Returns whether it showed one.
     fn ensureSelection(a: *App) bool {
         const s = a.server orelse return false;
+        if (a.single) |mode| return a.selectSingle(s, mode);
         // The create reply and the first view may arrive in either order.
         if (a.pending_session) |id| if (s.sessionView(id)) |v| if (v.windows.len > 0) {
             a.showBoard(false);
@@ -1930,6 +2011,11 @@ pub const App = struct {
         if (s.sessionView(sid) == null) return;
         const w = a.shownWindow();
         ws.show(sid, w);
+        if (a.single != null) {
+            a.singleTitle();
+            a.headersChanged();
+            return;
+        }
         s.readyTerminals(sid, if (w) |shown| shown.id else null);
         a.selectSidebarRow();
         // The activity panel marks the rows of the tab on screen.
@@ -1961,6 +2047,7 @@ pub const App = struct {
     /// Brings the sidebar, and with it the tabs, up to date before the next frame, however often
     /// it's asked: one change on a server asks several times over.
     pub fn rebuildSidebar(a: *App) void {
+        if (a.single != null) return;
         a.sidebar_stale = true;
         // Rows of a host that was just removed can't wait: they point at it.
         for (a.rows.items) |r| if (r) |row| {
@@ -2159,6 +2246,12 @@ pub const App = struct {
 
     /// Applies where tabs go: the sidebar's side, and the strip above the panes.
     pub fn tabsChanged(a: *App) void {
+        if (a.single != null) {
+            a.corner.setVisible(0);
+            a.split.setEnableShowGesture(0);
+            a.split.setShowSidebar(0);
+            return;
+        }
         const pos = settings.current.tab_position;
         a.split.setSidebarPosition(if (pos == .right) .end else .start);
         a.sidebar_handle.setHalign(if (pos == .right) .start else .end);
@@ -3158,7 +3251,7 @@ pub const App = struct {
     var swipe_done = false;
 
     fn swiped(_: *gtk.EventControllerScroll, dx: f64, dy: f64, a: *App) callconv(.c) c_int {
-        if (!settings.current.trackpad_gestures) return 0;
+        if (a.single != null or !settings.current.trackpad_gestures) return 0;
         // A pause means a new gesture, also when the trackpad never said the last one ended.
         const now = glib.getMonotonicTime();
         if (now - swipe_at > 250_000) swipeReset();
@@ -3872,6 +3965,10 @@ pub const App = struct {
     fn performInner(ctx: *anyopaque, action: []const u8, args: ?@import("../util/json.zig").Value, session_id: ?[]const u8) bool {
         const h: *Host = @ptrCast(@alignCast(ctx));
         const a = h.app;
+        if (a.single != null) {
+            if (session_id) |sid| if (!eqlOpt(a.session_id, sid)) return false;
+            if (!standalone.allows(action)) return false;
+        }
         // A key bound on one host acts on that host's sessions.
         a.selectHost(h);
         const J = @import("../util/json.zig");
@@ -3882,6 +3979,7 @@ pub const App = struct {
         };
         if (std.mem.eql(u8, action, "session.select")) {
             setSlot(&a.window_id, J.str(args, "window_id"));
+            if (a.window_id) |wid| if (session_id) |sid| h.server.focusWindow(sid, wid);
             a.showSelected();
             a.rebuildSidebar();
             return true;
@@ -3998,11 +4096,11 @@ pub const App = struct {
             a.toggleVisible();
             return true;
         }
-        if (is(action, "client.window.new")) return a.openAppWindow(null);
+        if (is(action, "client.window.new")) return openAppWindow(.normal);
         if (is(action, "client.tab.move_to_new_window")) {
-            const w = a.shownWindow() orelse return false;
-            const sid = a.session_id orelse return false;
-            if (!a.openAppWindow(.{ sid, w.id })) return false;
+            const tab = a.shownTab() orelse return false;
+            const sid = tab.session_id;
+            if (!openAppWindow(.{ .tab = tab })) return false;
             // This window moves on, so the tab shows in the new one only: to another tab of the
             // session, or another session when it has just this one.
             const v = (a.server orelse return true).sessionView(sid) orelse return true;
@@ -4429,23 +4527,51 @@ pub const App = struct {
         return true;
     }
 
+    fn openSingle(a: *App) void {
+        const tab = a.shownTab() orelse return;
+        if (!openAppWindow(.{ .single = tab })) a.toast("Couldn’t open a single window");
+    }
+
+    fn openSingleRow(a: *App, where: []const u8, window_id: []const u8) void {
+        const space = std.mem.indexOfScalar(u8, where, ' ') orelse return;
+        for (a.hosts.items) |h| if (std.mem.eql(u8, h.page, where[0..space])) {
+            const tab: Tab = .{ .host = h, .session_id = where[space + 1 ..], .window_id = window_id };
+            if (!openAppWindow(.{ .single = tab })) a.toast("Couldn’t open a single window");
+            return;
+        };
+    }
+
     /// Opens another Renux window, a process of its own, optionally showing one tab.
-    fn openAppWindow(a: *App, show: ?struct { []const u8, []const u8 }) bool {
+    fn openAppWindow(show: union(enum) { normal, tab: Tab, single: Tab }) bool {
         // The new window reads the settings file as it starts, so it must hold every change made here.
         settings.flush();
         var exe: [4096]u8 = undefined;
         const n = std.process.executablePath(@import("../main.zig").io, &exe) catch return false;
         if (n >= exe.len) return false;
         exe[n] = 0;
-        var env = glib.getEnviron();
-        if (show) |sw| {
-            const h = a.current orelse return false;
-            const open = std.fmt.allocPrintSentinel(gpa, "{s}\t{s}\t{s}", .{ h.server.url, sw[0], sw[1] }, 0) catch return false;
-            defer gpa.free(open);
-            env = glib.environSetenv(env, "RENUX_OPEN", open.ptr, 1);
-        } else env = glib.environUnsetenv(env, "RENUX_OPEN");
+        var env = glib.environUnsetenv(glib.getEnviron(), "RENUX_OPEN");
         defer glib.strfreev(@ptrCast(env));
-        var argv = [_:null]?[*:0]u8{@ptrCast(&exe)};
+        var argv = [_:null]?[*:0]u8{ @ptrCast(&exe), null, null };
+        var id_buf: [256]u8 = undefined;
+        switch (show) {
+            .normal => {},
+            .tab => |tab| {
+                const open = std.fmt.allocPrintSentinel(gpa, "{s}\t{s}\t{s}", .{ tab.host.server.url, tab.session_id, tab.window_id }, 0) catch return false;
+                defer gpa.free(open);
+                env = glib.environSetenv(env, "RENUX_OPEN", open.ptr, 1);
+            },
+            .single => |tab| {
+                const server = tab.host.server;
+                const urls = if (server.keys_from) |local|
+                    std.fmt.allocPrintSentinel(gpa, "{s},{s}", .{ server.url, local.url }, 0) catch return false
+                else
+                    gpa.dupeSentinel(u8, server.url, 0) catch return false;
+                defer gpa.free(urls);
+                env = glib.environSetenv(env, "RENUX_SERVER", urls.ptr, 1);
+                argv[1] = @constCast("--single");
+                argv[2] = (std.fmt.bufPrintSentinel(&id_buf, "{s}", .{tab.window_id}, 0) catch return false).ptr;
+            },
+        }
         var err: ?*glib.Error = null;
         if (glib.spawnAsync(null, &argv, env, .{}, null, null, null, &err) == 0) {
             if (err) |e| {
@@ -4626,6 +4752,7 @@ pub const App = struct {
     fn shownWindow(a: *App) ?*view.Window {
         const s = a.server orelse return null;
         const v = s.sessionView(a.session_id orelse return null) orelse return null;
+        if (a.single != null) return v.window(a.window_id orelse return null);
         return (if (a.window_id) |wid| v.window(wid) else null) orelse v.activeWindow();
     }
 
@@ -4662,6 +4789,7 @@ pub const App = struct {
             .{ "close-pane", closePane, "" },
             .{ "zoom-pane", zoomPane, "" },
             .{ "new-window", newWindow, "" },
+            .{ "open-single", openSingle, "" },
             .{ "new-session", newSession, "" },
             .{ "retry", retry, "" },
             .{ "change-server", changeServer, "" },
@@ -4736,7 +4864,7 @@ pub const App = struct {
             _ = gio.SimpleAction.signals.activate.connect(action, *App, &Thunk.run, a, .{});
             a.app.as(gio.ActionMap).addAction(action.as(gio.Action));
         }
-        inline for (.{ .{ "close-window", closeWindowAction }, .{ "toggle-window", toggleWindow }, .{ "toggle-unread", toggleUnread }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
+        inline for (.{ .{ "close-window", closeWindowAction }, .{ "open-single-row", openSingleRow }, .{ "toggle-window", toggleWindow }, .{ "toggle-unread", toggleUnread }, .{ "rename-window", renameWindowAction }, .{ "show-block", showBlockAction }, .{ "show-window", showWindowAction } }) |e| {
             const action = gio.SimpleAction.new(e[0], glib.VariantType.new("s"));
             const Thunk = struct {
                 fn run(_: *gio.SimpleAction, param: ?*glib.Variant, app: *App) callconv(.c) void {
@@ -5061,7 +5189,7 @@ pub const App = struct {
         const s = a.server orelse return;
         const sid = a.session_id orelse return;
         const block = if (a.workspace) |ws| ws.focusedBlock() else null;
-        Palette.open(s, a.app.as(gtk.Application), a.window.as(gtk.Widget), sid, block);
+        Palette.open(s, a.app.as(gtk.Application), a.window.as(gtk.Widget), sid, block, a.single != null);
     }
 
     fn forwardPort(a: *App) void {
@@ -5336,7 +5464,8 @@ pub const App = struct {
     }
 
     pub fn headersChanged(a: *App) void {
-        @import("../ui/workspace.zig").show_headers = settings.current.show_headers;
+        const multiple = if (a.workspace) |ws| ws.panes.items.len > 1 else false;
+        @import("../ui/workspace.zig").show_headers = settings.current.show_headers and (a.single == null or multiple);
         for (a.hosts.items) |h| h.workspace.headersChanged();
         a.overview.headersChanged();
         a.markHeaders();
@@ -5345,7 +5474,7 @@ pub const App = struct {
     /// Without title rows, nothing makes room for the corner, so the panes start below it.
     fn markHeaders(a: *App) void {
         const w = a.window.as(gtk.Widget);
-        if (settings.current.show_headers) w.removeCssClass("no-headers") else w.addCssClass("no-headers");
+        if (a.single != null or settings.current.show_headers) w.removeCssClass("no-headers") else w.addCssClass("no-headers");
     }
 
     /// Applies the terminal options: padding, blink speed, palette, and the rest that redraw.
@@ -5609,6 +5738,7 @@ pub const App = struct {
     }
 
     pub fn viewsChanged(a: *App) void {
+        if (a.single != null) return;
         a.fillSidebarMenu();
         const st = &settings.current;
         a.board_button.as(gtk.Widget).setVisible(@intFromBool(st.agent_board));
@@ -5650,7 +5780,7 @@ pub const App = struct {
         a.bare = on;
         const w = a.window.as(gtk.Widget);
         if (on) w.addCssClass("bare") else w.removeCssClass("bare");
-        a.corner.setVisible(@intFromBool(!on));
+        a.corner.setVisible(@intFromBool(!on and a.single == null));
         sidebar_slide.from_under = on;
         a.side_slide.queueAllocate();
         a.overview.bareChanged();
@@ -6097,6 +6227,7 @@ fn fillWindowMenu(menu: *gio.Menu, want: RowPlan) void {
     const ids = full[want.host.page.len + 1 ..];
     menu.removeAll();
     inline for (.{
+        .{ "Open in Single Window", "app.open-single-row", full },
         .{ "Rename…", "app.rename-window", ids },
         .{ if (w.unread) "Mark as Read" else "Mark as Unread", "app.toggle-unread", full },
         .{ "Close window", "app.close-window", ids },

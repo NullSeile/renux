@@ -95,6 +95,20 @@ Rebuild your system as usual. The package installs the `renux` command and a des
 `renux --toggle` shows or hides the running window, for a desktop shortcut.
 Settings are kept in `~/.config/renux`.
 
+## Single-window mode
+
+Run `renux --single` to open a fresh local Rex session with one terminal, without the
+sidebar or tab strip. Bind that command to your desktop’s terminal shortcut (for example,
+Super+Enter). Each launch creates its own session, separate from `renux --toggle`.
+
+To open an existing Rex window, choose **Open in Single Window** from its **⋯** menu
+in the sidebar, or run the same command from the palette for the current tab. From the
+shell, use `renux --single window:ID` with the full `window_id` from `rex window ls --json`.
+
+The standalone view stays on that window even when another client switches tabs. Its panes
+are shared, not copies. Closing the desktop window leaves the Rex session running. Closing
+the Rex window itself also closes its standalone view.
+
 ## Custom program icons
 
 Open **Settings → Themes → Program Icons → Open Folder** or go to
