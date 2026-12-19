@@ -26,7 +26,7 @@ pub const Session = struct {
     label: []u8,
 };
 
-pub const Change = enum { state, sessions, session_created, view, message, block, alert, keymap, hosts, bell, clipboard };
+pub const Change = enum { state, sessions, session_created, view, terminal_ready, message, block, alert, keymap, hosts, bell, clipboard };
 
 /// A key bound inside a Rex key mode, such as "resize".
 pub const ModeBinding = struct { mode: []const u8, keys: []const u8, action: []const u8, args: ?[]const u8 };
@@ -138,6 +138,9 @@ pub const Server = struct {
     warned_old: bool = false,
     sessions: std.ArrayList(Session) = .empty,
     views: std.StringHashMapUnmanaged(*view.SessionView) = .empty,
+    /// Null for the full app, empty until a standalone client finds its window.
+    only_window: ?[]u8 = null,
+    skip_initial_views: bool = false,
     /// Sessions whose view is being fetched, and whether to fetch once more afterwards.
     fetching: std.StringHashMapUnmanaged(bool) = .empty,
     attached: std.StringHashMapUnmanaged(void) = .empty,
@@ -251,12 +254,13 @@ pub const Server = struct {
         if (s.reconnect_token) |t| gpa.free(t);
         if (s.rex_version) |v| gpa.free(v);
         if (s.platform) |v| gpa.free(v);
+        if (s.only_window) |id| gpa.free(id);
         gpa.free(s.url);
         gpa.free(s.client_label);
         gpa.destroy(s);
     }
 
-    fn notify(s: *Server, what: Change, session_id: ?[]const u8) void {
+    pub fn notify(s: *Server, what: Change, session_id: ?[]const u8) void {
         if (s.observer) |o| o.changed(o.ctx, what, session_id);
     }
 
@@ -402,22 +406,24 @@ pub const Server = struct {
         s.scheduleReconnect(reason);
     }
 
+    fn noteRevision(s: *Server, revision: i64) void {
+        s.api_revision = revision;
+        if (s.only_window != null or revision == control.api_revision) return;
+        log.info("server uses API revision {d}; Renux was written for {d}", .{ revision, control.api_revision });
+        // Older servers lack calls Renux makes. Warn once in the full app.
+        if (revision > 0 and revision < control.min_api_revision and !s.warned_old) {
+            s.warned_old = true;
+            s.showMessage("This Rex server is older than Renux expects, so some things may not work. Update Rex on that computer.");
+        }
+    }
+
     fn onWelcome(ctx: *anyopaque, c: *Control, w: control.Welcome) void {
         const s: *Server = @ptrCast(@alignCast(ctx));
         if (c != s.attempt) return;
         s.autostart = false;
         if (s.reconnect_token) |t| gpa.free(t);
         s.reconnect_token = if (w.reconnect_token) |t| gpa.dupe(u8, t) catch null else null;
-        s.api_revision = w.api_revision;
-        if (w.api_revision != control.api_revision) {
-            log.info("server uses API revision {d}; Renux was written for {d}", .{ w.api_revision, control.api_revision });
-        }
-        // A newer server still speaks this revision. An older one lacks calls Renux makes, so say
-        // so once per server rather than let things fail one by one with no reason given.
-        if (w.api_revision > 0 and w.api_revision < control.min_api_revision and !s.warned_old) {
-            s.warned_old = true;
-            s.showMessage("This Rex server is older than Renux expects, so some things may not work. Update Rex on that computer.");
-        }
+        s.noteRevision(w.api_revision);
         if (!w.resumed) {
             freeKeys(&s.attached);
             // Nothing known from before is certain now: the server may have restarted, with its
@@ -448,12 +454,15 @@ pub const Server = struct {
                 s.clearSessions();
                 for (json.array(json.get(payload, "attach_all"), "sessions")) |item| s.addSession(item);
                 s.dropViewsOfGoneSessions();
-                for (s.sessions.items) |session| s.refreshView(session.id, -1);
+                // A fresh standalone session can't be in this list. Its creation event
+                // fetches the layout we need, even if other clients create sessions too.
+                if (!s.skip_initial_views) for (s.sessions.items) |session| s.refreshView(session.id, -1);
+                s.skip_initial_views = false;
                 s.retries = 0;
                 s.setState(.online, "");
                 s.keepOnTailnet();
                 s.fetchKeymap();
-                s.call("server.version", no_args, void, {}, gotVersion);
+                if (s.only_window == null) s.call("server.version", no_args, void, {}, gotVersion);
                 s.notify(.sessions, null);
 
                 // Streams carry on; any whose session ended while away are dropped.
@@ -619,6 +628,11 @@ pub const Server = struct {
 
     fn handleBlockEvent(s: *Server, session_id: []const u8, payload: json.Value) void {
         const block = json.str(payload, "block_id") orelse return;
+        if (s.only_window) |id| {
+            const v = s.sessionView(session_id) orelse return;
+            const w = v.window(id) orelse return;
+            if (w.findBlock(block) == null) return;
+        }
         const name = json.str(payload, "name") orelse return;
         const fields = json.get(payload, "payload");
         const b = s.infoFor(block) orelse return;
@@ -971,11 +985,6 @@ pub const Server = struct {
         const action = json.str(payload, "action") orelse "";
         const args = json.get(payload, "args");
         const session_id = json.str(args, "session_id") orelse json.str(payload, "session_id");
-        if (eql(action, "session.select")) {
-            if (json.str(args, "window_id")) |w| if (session_id) |sid| s.focusWindow(sid, w);
-            if (s.performer) |p| _ = p.perform(p.ctx, action, args, session_id);
-            return s.reply(call_id, null, null);
-        }
         if (s.performer) |p| if (p.perform(p.ctx, action, args, session_id)) return s.reply(call_id, null, null);
         s.reply(call_id, "not_supported", "Renux can't do that yet");
     }
@@ -1138,7 +1147,10 @@ pub const Server = struct {
             return;
         };
         // A session whose last window just closed has nothing left in it, and goes too.
-        const emptied = v.windows.len == 0 and if (s.views.get(v.session_id)) |old| old.windows.len > 0 else false;
+        const emptied = v.windows.len == 0 and if (s.views.get(v.session_id)) |old|
+            (if (s.only_window) |id| old.window(id) != null else old.windows.len > 0)
+        else
+            false;
         const entry = s.views.getOrPut(gpa, v.session_id) catch return v.destroy();
         if (entry.found_existing) {
             const old = entry.value_ptr.*;
@@ -1157,10 +1169,24 @@ pub const Server = struct {
             session.label = copy;
             s.notify(.sessions, null);
         };
-        for (v.windows) |w| for (w.layers) |l| for (l.blocks) |blk| if (blk.isTerminal()) s.readDetails(v.session_id, blk.id);
+        for (v.windows) |*w| {
+            if (s.only_window) |id| if (!eql(w.id, id)) continue;
+            s.readWindowDetails(v.session_id, w);
+        }
         if (s.tracksSpawns()) _ = lineage.viewChanged(v);
         s.notify(.view, v.session_id);
         if (emptied) s.destroySession(v.session_id);
+    }
+
+    /// The first view arrived before we knew which window to watch.
+    pub fn pinWindow(s: *Server, session_id: []const u8, window_id: []const u8) void {
+        setStr(&s.only_window, window_id);
+        const v = s.sessionView(session_id) orelse return;
+        s.readWindowDetails(session_id, v.window(window_id) orelse return);
+    }
+
+    fn readWindowDetails(s: *Server, session_id: []const u8, w: *const view.Window) void {
+        for (w.layers) |l| for (l.blocks) |blk| if (blk.isTerminal()) s.readDetails(session_id, blk.id);
     }
 
     // Terminals.
@@ -1885,8 +1911,11 @@ pub const Server = struct {
     fn createdSession(s: *Server, _: *void, r: Result) void {
         // Only the reply identifies a session we asked for. Every client gets the event.
         switch (r) {
-            .ok => |p| s.notify(.session_created, json.str(p, "session_id") orelse return),
-            .err => |e| s.showMessage(e.message),
+            .ok => |p| s.notify(.session_created, json.str(p, "session_id")),
+            .err => |e| {
+                s.showMessage(e.message);
+                s.notify(.session_created, null);
+            },
         }
     }
 
@@ -1904,7 +1933,7 @@ pub const Server = struct {
         }
     };
 
-    /// Reads the person's actions and bindings for the command palette.
+    /// Check for updates only in the full app, not on every standalone launch.
     fn gotVersion(s: *Server, _: *void, r: Result) void {
         const payload = switch (r) {
             .ok => |p| p,
@@ -1971,6 +2000,7 @@ pub const Server = struct {
             for (json.array(payload, "bindings")) |b| {
                 if (json.str(b, "mode") != null) continue;
                 if (!eql(json.str(b, "action") orelse "", name)) continue;
+                if (s.only_window != null and json.array(b, "keys").len > 1) continue;
                 if (keys.items.len > 0) break;
                 for (json.array(b, "keys"), 0..) |k, i| {
                     if (i > 0) keys.append(a, ' ') catch {};
@@ -2041,6 +2071,8 @@ pub const Server = struct {
         const mine = @import("../settings/settings.zig").current.shortcuts.items;
         var out: std.ArrayList(Binding) = .empty;
         for (s.config_bindings) |b| {
+            // In a standalone terminal the first key (e.g. Ctrl+A) belongs to the shell.
+            if (s.only_window != null and b.keys.len > 1) continue;
             const replaced = for (mine) |sc| {
                 if (eql(sc.action, b.action) and eql(sc.args, b.args orelse "")) break true;
             } else false;
@@ -2051,6 +2083,7 @@ pub const Server = struct {
             var seq: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeScalar(u8, sc.keys, ' ');
             while (it.next()) |k| seq.append(a, a.dupe(u8, k) catch return) catch return;
+            if (s.only_window != null and seq.items.len > 1) continue;
             var lua = false;
             for (s.config_bindings) |b| if (eql(b.action, sc.action)) {
                 lua = b.lua;
@@ -2266,6 +2299,38 @@ test "a successful default keymap is parsed without a legacy retry" {
     try std.testing.expectEqualStrings("pane.zoom", s.config_bindings[0].action);
 }
 
+test "standalone terminals record the Rex revision without warning about it" {
+    var s: Server = .{ .url = &.{}, .client_label = &.{}, .only_window = &.{} };
+    defer s.message.deinit(gpa);
+    const old = control.min_api_revision - 1;
+    s.noteRevision(old);
+    try std.testing.expectEqual(old, s.api_revision);
+    try std.testing.expect(s.message.items.len == 0 and !s.warned_old);
+    s.only_window = null;
+    s.noteRevision(old);
+    try std.testing.expect(s.warned_old and s.message.items.len > 0);
+}
+
+test "standalone terminals keep direct shortcuts but don't intercept prefixes" {
+    const settings = @import("../settings/settings.zig");
+    const saved = settings.current.shortcuts;
+    defer settings.current.shortcuts = saved;
+    var recorded = [_]settings.Shortcut{.{ .action = @constCast("session.new"), .keys = @constCast("ctrl+b c"), .args = "" }};
+    settings.current.shortcuts.items = &recorded;
+    var bindings = [_]Binding{
+        .{ .keys = &.{ "ctrl+a", "c" }, .action = "client.tab.new", .args = null, .lua = false },
+        .{ .keys = &.{"ctrl+shift+space"}, .action = "pane.copy_mode.enter", .args = null, .lua = false },
+    };
+    var s: Server = .{ .url = &.{}, .client_label = &.{}, .config_bindings = &bindings, .only_window = &.{} };
+    defer s.overrides_arena.deinit();
+    s.applyShortcuts();
+    try std.testing.expectEqual(1, s.keyBindings().len);
+    try std.testing.expectEqualStrings("pane.copy_mode.enter", s.keyBindings()[0].action);
+    s.only_window = null;
+    s.applyShortcuts();
+    try std.testing.expectEqual(4, s.keyBindings().len);
+}
+
 test "mark unread follows the tab prefix without replacing a binding or a recorded shortcut" {
     const settings = @import("../settings/settings.zig");
     const shortcuts = settings.current.shortcuts;
@@ -2316,6 +2381,28 @@ test "an unread reminder follows its window through a fresh view and ends with i
     s.applyView(changes[2]);
     s.applyView(changes[3]);
     try std.testing.expect(!s.sessionView("s").?.window("a").?.unread);
+}
+
+test "a standalone client ignores events from other windows in the same session" {
+    const s = try gpa.create(Server);
+    s.* = .{ .url = &.{}, .client_label = &.{}, .only_window = &.{} };
+    defer s.destroy();
+    const parsed = try std.json.parseFromSlice(json.Value, std.testing.allocator,
+        \\[{"session_id":"s","windows":[
+        \\  {"window_id":"one","layers":[{"blocks":[{"block_id":"a"}]}]},
+        \\  {"window_id":"two","layers":[{"blocks":[{"block_id":"b"}]}]}]},
+        \\ {"block_id":"a","name":"bell"},{"block_id":"b","name":"bell"}]
+    , .{});
+    defer parsed.deinit();
+    const items = parsed.value.array.items;
+    const v = (try view.parse(items[0])).?;
+    try s.views.put(gpa, v.session_id, v);
+    s.handleBlockEvent("s", items[1]);
+    try std.testing.expect(s.blocks.count() == 0);
+    s.pinWindow("s", "one");
+    s.handleBlockEvent("s", items[1]);
+    s.handleBlockEvent("s", items[2]);
+    try std.testing.expect(s.blockInfo("a").?.attention and s.blockInfo("b") == null);
 }
 
 test "repeated prefetch leaves room for a switch and never evicts parked terminals" {

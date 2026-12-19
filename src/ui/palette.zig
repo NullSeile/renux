@@ -23,6 +23,7 @@ const local = [_]struct { title: [:0]const u8, action: [:0]const u8, words: []co
     .{ .title = "Previous prompt", .action = "app.prompt-prev", .words = "jump shell command up" },
     .{ .title = "Next prompt", .action = "app.prompt-next", .words = "jump shell command down" },
     .{ .title = "New window", .action = "app.new-window", .words = "tab" },
+    .{ .title = "Open in Single Window", .action = "app.open-single", .words = "standalone separate tab" },
     .{ .title = "New session", .action = "app.new-session", .words = "" },
     .{ .title = "Forward Port…", .action = "app.forward-port", .words = "client.host.forward_port localhost remote tunnel browser tcp" },
     .{ .title = "Toggle sidebar", .action = "app.toggle-sidebar", .words = "hide show" },
@@ -54,7 +55,8 @@ const small_actions = [_]struct { title: []const u8, name: []const u8, category:
     .{ .title = "Go to directory…", .name = "pane.go_to_directory", .category = "Pane" },
 };
 
-fn switchedOff(action: []const u8) bool {
+fn switchedOff(action: []const u8, single: bool) bool {
+    if (single and !@import("../app/single.zig").allows(action)) return true;
     const st = &settings.current;
     const eql = std.mem.eql;
     if (!st.overview and (eql(u8, action, "app.overview") or eql(u8, action, "client.overview.toggle"))) return true;
@@ -92,7 +94,7 @@ pub const Palette = struct {
     session_id: []u8,
     block_id: ?[]u8,
 
-    pub fn open(server: *Server, app: *gtk.Application, parent: *gtk.Widget, session_id: []const u8, block_id: ?[]const u8) void {
+    pub fn open(server: *Server, app: *gtk.Application, parent: *gtk.Widget, session_id: []const u8, block_id: ?[]const u8, single: bool) void {
         const p = gpa.create(Palette) catch return;
         const owned_session = gpa.dupe(u8, session_id) catch {
             gpa.destroy(p);
@@ -117,14 +119,15 @@ pub const Palette = struct {
 
         // An action without a title is a call a program makes, such as reading a terminal's
         // screen, not a command for a person to run; those stay out of the list.
-        for (server.actions) |a| if (!std.mem.eql(u8, a.title, a.name) and !switchedOff(a.name)) p.add(a.title, a.category, a.keys, a.keywords, a.name, true, null);
+        for (server.actions) |a| if (!std.mem.eql(u8, a.title, a.name) and !switchedOff(a.name, single)) p.add(a.title, a.category, a.keys, a.keywords, a.name, true, null);
         for (small_actions) |item| {
+            if (switchedOff(item.name, single)) continue;
             const listed = for (server.actions) |a| {
                 if (std.mem.eql(u8, a.name, item.name) and !std.mem.eql(u8, a.title, a.name)) break true;
             } else false;
             if (!listed) p.add(item.title, item.category, "", "", item.name, true, null);
         }
-        for (local, 0..) |l, i| if (!switchedOff(l.action)) p.add(l.title, "Renux", "", l.words, l.action, false, i);
+        for (local, 0..) |l, i| if (!switchedOff(l.action, single)) p.add(l.title, "Renux", "", l.words, l.action, false, i);
 
         p.filter("");
         p.dialog.present(parent);
