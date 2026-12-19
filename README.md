@@ -100,6 +100,8 @@ Settings are kept in `~/.config/renux`.
 Run `renux --single` to open a fresh local Rex session with one terminal, without the
 sidebar or tab strip. Bind that command to your desktop’s terminal shortcut (for example,
 Super+Enter). Each launch creates its own session, separate from `renux --toggle`.
+Rex prefixes go straight to the terminal, so Ctrl+A moves to the start of the line in
+shells that use that shortcut. Single-key shortcuts still work.
 
 To open an existing Rex window, choose **Open in Single Window** from its **⋯** menu
 in the sidebar, or run the same command from the palette for the current tab. From the

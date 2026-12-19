@@ -1926,6 +1926,7 @@ pub const Server = struct {
             for (json.array(payload, "bindings")) |b| {
                 if (json.str(b, "mode") != null) continue;
                 if (!eql(json.str(b, "action") orelse "", name)) continue;
+                if (s.only_window != null and json.array(b, "keys").len > 1) continue;
                 if (keys.items.len > 0) break;
                 for (json.array(b, "keys"), 0..) |k, i| {
                     if (i > 0) keys.append(a, ' ') catch {};
@@ -1996,6 +1997,8 @@ pub const Server = struct {
         const mine = @import("../settings/settings.zig").current.shortcuts.items;
         var out: std.ArrayList(Binding) = .empty;
         for (s.config_bindings) |b| {
+            // In a standalone terminal the first key (e.g. Ctrl+A) belongs to the shell.
+            if (s.only_window != null and b.keys.len > 1) continue;
             const replaced = for (mine) |sc| {
                 if (eql(sc.action, b.action) and eql(sc.args, b.args orelse "")) break true;
             } else false;
@@ -2006,6 +2009,7 @@ pub const Server = struct {
             var seq: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeScalar(u8, sc.keys, ' ');
             while (it.next()) |k| seq.append(a, a.dupe(u8, k) catch return) catch return;
+            if (s.only_window != null and seq.items.len > 1) continue;
             var lua = false;
             for (s.config_bindings) |b| if (eql(b.action, sc.action)) {
                 lua = b.lua;
@@ -2219,6 +2223,26 @@ test "a successful default keymap is parsed without a legacy retry" {
     try std.testing.expectEqual(@as(usize, 1), s.config_bindings.len);
     try std.testing.expectEqual(@as(usize, 1), s.bindings.len);
     try std.testing.expectEqualStrings("pane.zoom", s.config_bindings[0].action);
+}
+
+test "standalone terminals keep direct shortcuts but don't intercept prefixes" {
+    const settings = @import("../settings/settings.zig");
+    const saved = settings.current.shortcuts;
+    defer settings.current.shortcuts = saved;
+    var recorded = [_]settings.Shortcut{.{ .action = @constCast("session.new"), .keys = @constCast("ctrl+b c"), .args = "" }};
+    settings.current.shortcuts.items = &recorded;
+    var bindings = [_]Binding{
+        .{ .keys = &.{ "ctrl+a", "c" }, .action = "client.tab.new", .args = null, .lua = false },
+        .{ .keys = &.{"ctrl+shift+space"}, .action = "pane.copy_mode.enter", .args = null, .lua = false },
+    };
+    var s: Server = .{ .url = &.{}, .client_label = &.{}, .config_bindings = &bindings, .only_window = &.{} };
+    defer s.overrides_arena.deinit();
+    s.applyShortcuts();
+    try std.testing.expectEqual(1, s.keyBindings().len);
+    try std.testing.expectEqualStrings("pane.copy_mode.enter", s.keyBindings()[0].action);
+    s.only_window = null;
+    s.applyShortcuts();
+    try std.testing.expectEqual(4, s.keyBindings().len);
 }
 
 test "mark unread follows the tab prefix without replacing a binding or a recorded shortcut" {
