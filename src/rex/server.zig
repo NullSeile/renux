@@ -659,7 +659,7 @@ pub const Server = struct {
                 if (bytes > 8 * 1024 * 1024) return s.showMessage("That copy is too large for the clipboard");
                 const id = json.int(fields, "id") orelse 0;
                 const d: Owned = .{ .text = gpa.dupe(u8, block) catch return };
-                s.call("com.superlogical.terminal.clipboard_read", .{ .session_id = session_id, .block_id = block, .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, Owned, d, gotLargeCopy);
+                s.call("block.method", .{ .session_id = session_id, .block_id = block, .method = "clipboard_read", .args = .{ .id = id, .offset = 0, .max_bytes = bytes } }, Owned, d, gotLargeCopy);
             }
             return;
         } else if (eql(name, "progress_report")) {
@@ -1238,7 +1238,7 @@ pub const Server = struct {
             if (shown_window) |id| if (eql(w.id, id)) continue;
             for (w.layers) |l| for (l.blocks) |b| {
                 if (room == 0) return;
-                if (!b.isTerminal() or s.streams.contains(b.id)) continue;
+                if (!b.hasTerminalUI() or s.streams.contains(b.id)) continue;
                 room -= 1;
                 if (s.terminal(session_id, b.id) != null) s.parkTerminal(b.id);
             };
@@ -1370,7 +1370,7 @@ pub const Server = struct {
 
     /// Reads the screen as escape sequences, for when a snapshot can't be decoded.
     pub fn readScreen(s: *Server, st: *Stream) void {
-        s.call("com.superlogical.terminal.format", .{ .session_id = st.session_id, .block_id = st.block_id, .args = .{ .format = "vt" } }, Owned, .{ .text = gpa.dupe(u8, st.block_id) catch return }, gotScreen);
+        s.call("block.method", .{ .session_id = st.session_id, .block_id = st.block_id, .method = "format", .args = .{ .format = "vt" } }, Owned, .{ .text = gpa.dupe(u8, st.block_id) catch return }, gotScreen);
     }
 
     fn gotScreen(s: *Server, block: *Owned, r: Result) void {
@@ -1537,7 +1537,7 @@ pub const Server = struct {
 
     /// Types text into a terminal as if from the keyboard.
     pub fn writeText(s: *Server, session_id: []const u8, block_id: []const u8, text: []const u8) void {
-        s.act(session_id, "com.superlogical.terminal.write", .{ .session_id = session_id, .block_id = block_id, .args = .{ .data = text } });
+        s.act(session_id, "block.method", .{ .session_id = session_id, .block_id = block_id, .method = "write", .args = .{ .data = text } });
     }
 
     pub fn paste(s: *Server, session_id: []const u8, block_id: []const u8, text: []const u8) void {
@@ -1592,9 +1592,10 @@ pub const Server = struct {
 
     // Changes. Failures are shown to the person.
 
-    /// Fits a block to this window: asks for the size, then takes ownership so it applies now.
+    /// The viewer and file browser speak the terminal protocol but aren't owned by
+    /// the terminal creator. Dispatch resize through the block, then claim its size.
     pub fn fitBlock(s: *Server, session_id: []const u8, block_id: []const u8, cols: u16, rows: u16, cell_w: u32, cell_h: u32) void {
-        s.act(session_id, "com.superlogical.terminal.resize", .{ .session_id = session_id, .block_id = block_id, .args = .{
+        s.act(session_id, "block.method", .{ .session_id = session_id, .block_id = block_id, .method = "resize", .args = .{
             .columns = cols,
             .rows = rows,
             .cell_width_px = std.math.clamp(cell_w, 1, 65535),
