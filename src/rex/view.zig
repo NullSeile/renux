@@ -27,6 +27,12 @@ pub const Block = struct {
     creator: []const u8,
     flavor: []const u8,
     owner: ?[]const u8,
+    terminal_ui: bool = false,
+
+    /// Older sessions omit ui. Only shell blocks also have a process to track.
+    pub fn hasTerminalUI(b: Block) bool {
+        return b.terminal_ui or b.isTerminal();
+    }
 
     pub fn isTerminal(b: Block) bool {
         return std.mem.endsWith(u8, b.creator, ".terminal");
@@ -173,6 +179,9 @@ pub fn parseBlock(a: std.mem.Allocator, b: json.Value) !?Block {
         .creator = try a.dupe(u8, json.str(b, "creator_name") orelse ""),
         .flavor = try a.dupe(u8, json.str(b, "flavor") orelse ""),
         .owner = try dupeOpt(a, json.str(b, "owner")),
+        .terminal_ui = for (json.array(b, "ui")) |ui| {
+            if (ui == .string and std.mem.eql(u8, ui.string, "terminal")) break true;
+        } else false,
     };
 }
 
@@ -243,6 +252,24 @@ test "keeps an explicit label that resembles a generated one" {
         .layers = &.{},
     };
     try std.testing.expectEqualStrings("Window deadbeef", w.title().?);
+}
+
+test "terminal UI is independent of shell process tracking" {
+    const text =
+        \\[{"block_id":"s","creator_name":"com.superlogical.terminal"},
+        \\ {"block_id":"v","creator_name":"com.superlogical.viewer","ui":["terminal"]},
+        \\ {"block_id":"b","creator_name":"com.superlogical.fs","ui":["terminal"]},
+        \\ {"block_id":"f","creator_name":"com.superlogical.fs"}]
+    ;
+    var parsed = try std.json.parseFromSlice(json.Value, gpa, text, .{});
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    for (parsed.value.array.items, 0..) |item, i| {
+        const block = (try parseBlock(arena.allocator(), item)).?;
+        try std.testing.expectEqual(i == 0, block.isTerminal());
+        try std.testing.expectEqual(i != 3, block.hasTerminalUI());
+    }
 }
 
 test "parses a split window" {

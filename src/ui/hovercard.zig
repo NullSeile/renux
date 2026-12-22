@@ -308,7 +308,7 @@ fn gather(al: std.mem.Allocator, ctx: *const Ctx, w: *const view.Window) []Pane 
     var panes: std.ArrayList(Pane) = .empty;
     var buf: [320]u8 = undefined;
     for (w.layers) |l| for (l.blocks) |b| {
-        if (!b.isTerminal() or panes.items.len == max_panes) continue;
+        if (!b.hasTerminalUI() or panes.items.len == max_panes) continue;
         const info = ctx.server.blockInfo(b.id);
         // What runs there: the title a program gave its pane, or the program's name.
         const prog: ?[]const u8 = if (info) |i| ((if (i.has_status) i.status_app else null) orelse i.program) else null;
@@ -322,9 +322,10 @@ fn gather(al: std.mem.Allocator, ctx: *const Ctx, w: *const view.Window) []Pane 
             .window_id = al.dupe(u8, ctx.window_id) catch continue,
             .block_id = al.dupe(u8, b.id) catch continue,
         };
+        const name = if (!b.isTerminal() and b.label.len > 0) b.label else programs.displayTitle(&buf, prog, null);
         var pane: Pane = .{
             .id = target.block_id,
-            .name = z(al, own_title orelse programs.displayTitle(&buf, prog, null)) orelse continue,
+            .name = z(al, own_title orelse name) orelse continue,
             .status = Status.of(info),
             .target = target,
         };

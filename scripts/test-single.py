@@ -58,6 +58,25 @@ with tempfile.TemporaryDirectory() as root:
         sid, = sessions()
         window, = rex("window", "ls", "-s", sid)["windows"]
         wait(prepared)
+
+        # Non-shell panes support resize via block.method, not terminal.resize.
+        # A successful request records the client's desired size even before ownership.
+        flavors = {f["flavor"] for c in rex("block", "types")["creators"] for f in c["flavors"]}
+        def check_size(block):
+            def fitted():
+                size = json.loads(sp.check_output([
+                    "rex", "--autostart=false", "-S", url, "block", "call", "-s", sid, "-b", block, "size",
+                ], env=env, timeout=5))
+                return any(d["client_id"] == size["owner"] and d["columns"] == size["columns"]
+                           and d["rows"] == size["rows"] for d in size.get("desired") or [])
+
+            wait(fitted)
+
+        check_size(rex("block", "ls", "-s", sid)["blocks"][0]["block_id"])
+        for flavor in ("com.superlogical.viewer.file", "com.superlogical.fs.browser"):
+            if flavor in flavors:
+                block, = rex("block", "new", "-s", sid, flavor)["block_ids"]
+                check_size(block)
         sp.run([renux, "--single", window["window_id"]], env=env, check=True, timeout=5)
         wait(prepared)
         assert sessions() == [sid], "opening an existing window created another session"
